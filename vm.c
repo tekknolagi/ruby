@@ -757,7 +757,7 @@ rb_zjit_baseline_insn_func(int opcode)
     return zjit_insn_func_table[opcode];
 }
 
-VALUE rb_zjit_baseline_vm_exec(rb_execution_context_t *ec);
+VALUE rb_zjit_baseline_vm_exec(rb_execution_context_t *ec, rb_control_frame_t *finish_cfp);
 
 /* Return the call counter that baseline code increments */
 unsigned int *
@@ -791,9 +791,10 @@ rb_zjit_baseline_frame_changed(rb_execution_context_t *ec, rb_control_frame_t *c
      * JIT code, so run them to completion in the interpreter like vm_exec_core().
      * A side exit from JIT-to-JIT calls may leave more than one frame, so finish
      * at the frame right above this one. */
+    rb_control_frame_t *finish_cfp = RUBY_VM_NEXT_CONTROL_FRAME(cfp);
     stack_check(ec);
-    VM_ENV_FLAGS_SET(RUBY_VM_NEXT_CONTROL_FRAME(cfp)->ep, VM_FRAME_FLAG_FINISH);
-    *cfp->sp++ = rb_zjit_baseline_vm_exec(ec);
+    VM_ENV_FLAGS_SET(finish_cfp->ep, VM_FRAME_FLAG_FINISH);
+    *cfp->sp++ = rb_zjit_baseline_vm_exec(ec, finish_cfp);
     return Qundef;
 }
 
@@ -3005,11 +3006,18 @@ vm_exec_bottom_rescue(void *context)
 #endif
 
 static inline VALUE
-vm_exec_jit(rb_execution_context_t *ec, bool jit)
+vm_exec_jit(rb_execution_context_t *ec, bool jit, rb_control_frame_t *finish_cfp)
 {
     VALUE result = Qundef;
 
     EC_PUSH_TAG(ec);
+#if USE_ZJIT
+    /* Frames below ec->cfp run in this tag too, so materialize ZJIT frames down to the FINISH frame */
+    if (finish_cfp) {
+        _tag.cfp = finish_cfp;
+        _tag.zjit_frame_active = CFP_ZJIT_FRAME_P(finish_cfp);
+    }
+#endif
 
     _tag.retval = Qnil;
 
@@ -3048,15 +3056,15 @@ vm_exec_jit(rb_execution_context_t *ec, bool jit)
 VALUE
 vm_exec(rb_execution_context_t *ec)
 {
-    return vm_exec_jit(ec, true);
+    return vm_exec_jit(ec, true, NULL);
 }
 
 #if USE_ZJIT && !OPT_CALL_THREADED_CODE
 /* Run the interpreter without JIT code like vm_exec_core() after JIT_EXEC() */
 VALUE
-rb_zjit_baseline_vm_exec(rb_execution_context_t *ec)
+rb_zjit_baseline_vm_exec(rb_execution_context_t *ec, rb_control_frame_t *finish_cfp)
 {
-    return vm_exec_jit(ec, false);
+    return vm_exec_jit(ec, false, finish_cfp);
 }
 #endif
 

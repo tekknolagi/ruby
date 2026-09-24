@@ -1102,11 +1102,31 @@ pub fn with_vm_lock<F, R>(loc: SourceLocation, func: F) -> R
 where
     F: FnOnce() -> R + UnwindSafe,
 {
+    vm_lock_impl(loc, true, func)
+}
+
+/// Like [with_vm_lock], but without waiting for other Ruby threads to sleep.
+/// Enough for JIT data that is only accessed with the VM lock, e.g. profiles.
+pub fn with_vm_lock_no_barrier<F, R>(loc: SourceLocation, func: F) -> R
+where
+    F: FnOnce() -> R + UnwindSafe,
+{
+    vm_lock_impl(loc, false, func)
+}
+
+fn vm_lock_impl<F, R>(loc: SourceLocation, barrier: bool, func: F) -> R
+where
+    F: FnOnce() -> R + UnwindSafe,
+{
     let file = loc.file.as_ptr();
     let line = loc.line;
     let mut recursive_lock_level: c_uint = 0;
 
-    unsafe { rb_jit_vm_lock_then_barrier(&mut recursive_lock_level, file, line) };
+    if barrier {
+        unsafe { rb_jit_vm_lock_then_barrier(&mut recursive_lock_level, file, line) };
+    } else {
+        unsafe { rb_jit_vm_lock(&mut recursive_lock_level, file, line) };
+    }
     // Ensure GC is off while we have the VM lock because:
     //   1. We create many transient Rust collections that hold VALUEs during compilation.
     //      It's extremely tricky to properly marked and reference update these, not to

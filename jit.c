@@ -618,6 +618,14 @@ rb_jit_vm_lock_then_barrier(unsigned int *recursive_lock_level, const char *file
     rb_vm_barrier();
 }
 
+// Acquire the VM lock without a barrier, for mutating JIT data other ractors
+// don't read without the lock.
+void
+rb_jit_vm_lock(unsigned int *recursive_lock_level, const char *file, int line)
+{
+    rb_vm_lock_enter(recursive_lock_level, file, line);
+}
+
 // Release the VM lock. The lock level must point to the same integer used to
 // acquire the lock.
 void
