@@ -787,10 +787,12 @@ rb_zjit_baseline_frame_changed(rb_execution_context_t *ec, rb_control_frame_t *c
      * caller's stack, but the caller of JIT code expects to push it. */
     if (next_cfp == RUBY_VM_PREVIOUS_CONTROL_FRAME(cfp)) return *--next_cfp->sp;
 
-    /* The instruction pushed a callee frame, and JIT_EXEC() has already tried
-     * JIT code, so run it to completion in the interpreter like vm_exec_core(). */
+    /* The instruction pushed callee frames, and JIT_EXEC() has already tried
+     * JIT code, so run them to completion in the interpreter like vm_exec_core().
+     * A side exit from JIT-to-JIT calls may leave more than one frame, so finish
+     * at the frame right above this one. */
     stack_check(ec);
-    VM_ENV_FLAGS_SET(ec->cfp->ep, VM_FRAME_FLAG_FINISH);
+    VM_ENV_FLAGS_SET(RUBY_VM_NEXT_CONTROL_FRAME(cfp)->ep, VM_FRAME_FLAG_FINISH);
     *cfp->sp++ = rb_zjit_baseline_vm_exec(ec);
     return Qundef;
 }
