@@ -118,12 +118,13 @@ pub fn gen_baseline(cb: &mut CodeBlock, iseq: IseqPtr) -> Option<CodePtr> {
     mov(cb, EC, C_ARG_REGS[0]);
     mov(cb, CFP, C_ARG_REGS[1]);
 
-    // Count calls, and compile the ISEQ with the HIR compiler at the call threshold
+    // Count calls, and compile the ISEQ with the HIR compiler after profiling it until the call threshold.
+    // The interpreter counts the call that compiles the baseline code, and the first entry counts it again.
     load_imm(cb, X9, calls_ptr(iseq) as u64);
     ldur(cb, W10, A64Opnd::new_mem(32, X9, 0));
     add(cb, W10, W10, A64Opnd::new_uimm(1));
     stur(cb, W10, A64Opnd::new_mem(32, X9, 0));
-    load_imm(cb, X11, unsafe { rb_zjit_call_threshold }.into());
+    load_imm(cb, X11, (unsafe { rb_zjit_call_threshold } + 1).into());
     cmp(cb, W10, W11);
     branch(cb, Some(Condition::NE), entry_label);
     call(cb, rb_zjit_baseline_tier_up as *const u8);

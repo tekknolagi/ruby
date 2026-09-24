@@ -757,6 +757,8 @@ rb_zjit_baseline_insn_func(int opcode)
     return zjit_insn_func_table[opcode];
 }
 
+VALUE rb_zjit_baseline_vm_exec(rb_execution_context_t *ec);
+
 /* Return the call counter that baseline code increments */
 unsigned int *
 rb_zjit_baseline_calls_ptr(const rb_iseq_t *iseq)
@@ -785,11 +787,11 @@ rb_zjit_baseline_frame_changed(rb_execution_context_t *ec, rb_control_frame_t *c
      * caller's stack, but the caller of JIT code expects to push it. */
     if (next_cfp == RUBY_VM_PREVIOUS_CONTROL_FRAME(cfp)) return *--next_cfp->sp;
 
-    /* The instruction pushed a callee frame. Run it to completion like rb_vm_send(). */
+    /* The instruction pushed a callee frame, and JIT_EXEC() has already tried
+     * JIT code, so run it to completion in the interpreter like vm_exec_core(). */
     stack_check(ec);
-    VALUE val = Qundef;
-    VM_EXEC(ec, val);
-    *cfp->sp++ = val;
+    VM_ENV_FLAGS_SET(ec->cfp->ep, VM_FRAME_FLAG_FINISH);
+    *cfp->sp++ = rb_zjit_baseline_vm_exec(ec);
     return Qundef;
 }
 
@@ -3000,8 +3002,8 @@ vm_exec_bottom_rescue(void *context)
 }
 #endif
 
-VALUE
-vm_exec(rb_execution_context_t *ec)
+static inline VALUE
+vm_exec_jit(rb_execution_context_t *ec, bool jit)
 {
     VALUE result = Qundef;
 
@@ -3026,7 +3028,7 @@ vm_exec(rb_execution_context_t *ec)
 #else
     enum ruby_tag_type state;
     if ((state = EC_EXEC_TAG()) == TAG_NONE) {
-        if (UNDEF_P(result = jit_exec(ec))) {
+        if (!jit || UNDEF_P(result = jit_exec(ec))) {
             result = vm_exec_core(ec);
         }
         /* fallback to the VM */
@@ -3040,6 +3042,21 @@ vm_exec(rb_execution_context_t *ec)
     EC_POP_TAG();
     return result;
 }
+
+VALUE
+vm_exec(rb_execution_context_t *ec)
+{
+    return vm_exec_jit(ec, true);
+}
+
+#if USE_ZJIT && !OPT_CALL_THREADED_CODE
+/* Run the interpreter without JIT code like vm_exec_core() after JIT_EXEC() */
+VALUE
+rb_zjit_baseline_vm_exec(rb_execution_context_t *ec)
+{
+    return vm_exec_jit(ec, false);
+}
+#endif
 
 static inline VALUE
 vm_exec_loop(rb_execution_context_t *ec, enum ruby_tag_type state,
