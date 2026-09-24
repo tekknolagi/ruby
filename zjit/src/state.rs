@@ -7,7 +7,7 @@ use cruby::{ID, rb_callable_method_entry, get_def_method_serial, rb_gc_register_
 use std::sync::atomic::Ordering;
 use crate::invariants::Invariants;
 use crate::asm::CodeBlock;
-use crate::options::{get_option, rb_zjit_prepare_options};
+use crate::options::{get_option, rb_zjit_prepare_options, rb_zjit_baseline_p, rb_zjit_call_threshold, rb_zjit_profile_threshold};
 use crate::jit_frame::{JITFrame, JITFrameAllocator};
 use crate::stats::{Counters, InsnCounters, PerfettoTracer};
 use crate::virtualmem::CodePtr;
@@ -433,6 +433,16 @@ fn zjit_enable() {
         unsafe {
             rb_zjit_entry = zjit_entry;
             rb_zjit_compiling_p = true;
+        }
+
+        // With --zjit-baseline, --zjit-call-threshold is when to compile the baseline code,
+        // which profiles instructions until the call threshold for the HIR compiler.
+        if let Some(baseline_calls) = get_option!(baseline) {
+            unsafe {
+                rb_zjit_profile_threshold = rb_zjit_call_threshold;
+                rb_zjit_call_threshold = rb_zjit_call_threshold.saturating_add(baseline_calls);
+                rb_zjit_baseline_p = true;
+            }
         }
     });
 

@@ -27,7 +27,7 @@ use crate::backend::lir::{self, Assembler, CArgLocation, C_ARG_OPNDS, C_RET_OPND
 use crate::hir::{self, iseq_to_hir, BlockId, Invariant, RangeType, SideExitReason::{self, *}, SpecialBackrefSymbol, SpecialObjectType};
 use crate::hir::{BlockHandler, CCallVariadicData, CCallWithFrameData, CondBranchHasTypeData, Const, FieldName, FrameState, Function, Insn, InsnId, Recompile, SendDirectData, SendFallbackReason, qualified_method_name};
 use crate::hir_type::{types, Type};
-use crate::options::{get_option, InlineDepth, DEFAULT_MAX_VERSIONS};
+use crate::options::{get_option, rb_zjit_baseline_p, rb_zjit_call_threshold, InlineDepth, DEFAULT_MAX_VERSIONS};
 use crate::cast::IntoUsize;
 
 /// Maximum number of compiled versions per ISEQ.
@@ -194,7 +194,8 @@ pub extern "C" fn rb_zjit_iseq_gen_entry_point(iseq: IseqPtr, ec: EcPtr, jit_exc
     // Take a lock to avoid writing to ISEQ in parallel with Ractors.
     // with_vm_lock() does nothing if the program doesn't use Ractors.
     with_vm_lock(src_loc!(), || {
-        if get_option!(baseline) && !jit_exception {
+        // Compile the baseline code first, which compiles the ISEQ again at the call threshold
+        if unsafe { rb_zjit_baseline_p && !jit_exception && *crate::baseline::calls_ptr(iseq) < rb_zjit_call_threshold } {
             let cb = ZJITState::get_code_block();
             let code_ptr = crate::baseline::gen_baseline(cb, iseq);
             cb.mark_all_executable();

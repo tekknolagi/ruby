@@ -2,6 +2,9 @@
 //! for each YARV instruction (see rb_zjit_baseline_* in vm.c), so it supports
 //! every instruction. The functions keep the PC and SP in the control frame,
 //! and C functions handle anything but continuing to the next instruction.
+//!
+//! Baseline code is the first tier. It runs zjit_* instructions to profile the ISEQ,
+//! and it compiles the ISEQ with the HIR compiler at rb_zjit_call_threshold calls.
 
 #![allow(non_upper_case_globals)]
 
@@ -13,6 +16,13 @@ unsafe extern "C" {
     fn rb_zjit_baseline_insn_func(opcode: i32) -> *const u8;
     fn rb_zjit_baseline_frame_changed(ec: EcPtr, cfp: CfpPtr, next_cfp: CfpPtr) -> VALUE;
     fn rb_zjit_baseline_exec(ec: EcPtr, cfp: CfpPtr) -> VALUE;
+    fn rb_zjit_baseline_tier_up(ec: EcPtr, cfp: CfpPtr);
+    fn rb_zjit_baseline_calls_ptr(iseq: IseqPtr) -> *mut u32;
+}
+
+/// Return the call counter of an ISEQ
+pub fn calls_ptr(iseq: IseqPtr) -> *mut u32 {
+    unsafe { rb_zjit_baseline_calls_ptr(iseq) }
 }
 
 /// Compile an ISEQ with the baseline compiler
@@ -20,13 +30,15 @@ unsafe extern "C" {
 pub fn gen_baseline(cb: &mut CodeBlock, iseq: IseqPtr) -> Option<CodePtr> {
     use crate::asm::{Label, arm64::*};
     use crate::invariants::track_no_trace_point_assumption;
+    use crate::options::rb_zjit_call_threshold;
     use crate::payload::{get_or_create_iseq_payload, IseqCodePtrs, IseqStatus, IseqVersion};
     const EC: A64Opnd = X19;
     const CFP: A64Opnd = X20;
     const SP: A64Opnd = X31;
 
     let pc_at = |insn_idx: u32| unsafe { rb_iseq_pc_at_idx(iseq, insn_idx) } as u64;
-    let opcode_at = |insn_idx: u32| unsafe { rb_iseq_bare_opcode_at_pc(iseq, rb_iseq_pc_at_idx(iseq, insn_idx)) } as u32;
+    let opcode_at = |insn_idx: u32| unsafe { rb_iseq_opcode_at_pc(iseq, rb_iseq_pc_at_idx(iseq, insn_idx)) } as u32;
+    let bare_opcode_at = |insn_idx: u32| unsafe { rb_iseq_bare_opcode_at_pc(iseq, rb_iseq_pc_at_idx(iseq, insn_idx)) } as u32;
     let load_imm = |cb: &mut CodeBlock, reg, value: u64| {
         movz(cb, reg, A64Opnd::new_uimm(value & 0xffff), 0);
         for shift in [16, 32, 48] {
@@ -69,10 +81,19 @@ pub fn gen_baseline(cb: &mut CodeBlock, iseq: IseqPtr) -> Option<CodePtr> {
         branch(cb, Some(cond), label);
     };
 
+    // Reuse the baseline code if it's not invalidated
+    let payload = get_or_create_iseq_payload(iseq);
+    if let Some(IseqStatus::Compiled(code_ptrs)) = payload.baseline.map(|version| &unsafe { version.as_ref() }.status) {
+        return Some(code_ptrs.start_ptr);
+    }
+
     // Instruction functions don't fire events, so let the interpreter run trace_* instructions
     if unsafe { rb_zjit_iseq_tracing_currently_enabled() } {
         return None;
     }
+
+    // Profile every instruction that has a zjit_* instruction
+    unsafe { rb_zjit_profile_enable(iseq) };
     let iseq_size = unsafe { get_iseq_encoded_size(iseq) };
     let mut insn_idx = 0;
     while insn_idx < iseq_size {
@@ -86,6 +107,7 @@ pub fn gen_baseline(cb: &mut CodeBlock, iseq: IseqPtr) -> Option<CodePtr> {
     let insn_labels: Vec<Label> = (0..iseq_size).map(|idx| cb.new_label(format!("insn_{idx}"))).collect();
     let exec_label = cb.new_label("exec".into());
     let return_label = cb.new_label("return".into());
+    let entry_label = cb.new_label("entry".into());
     let frame_changed_label = cb.new_label("frame_changed".into());
 
     // Save EC and CFP in callee-saved registers
@@ -95,6 +117,17 @@ pub fn gen_baseline(cb: &mut CodeBlock, iseq: IseqPtr) -> Option<CodePtr> {
     stp_pre(cb, X19, X20, A64Opnd::new_mem(128, SP, -16));
     mov(cb, EC, C_ARG_REGS[0]);
     mov(cb, CFP, C_ARG_REGS[1]);
+
+    // Count calls, and compile the ISEQ with the HIR compiler at the call threshold
+    load_imm(cb, X9, calls_ptr(iseq) as u64);
+    ldur(cb, W10, A64Opnd::new_mem(32, X9, 0));
+    add(cb, W10, W10, A64Opnd::new_uimm(1));
+    stur(cb, W10, A64Opnd::new_mem(32, X9, 0));
+    load_imm(cb, X11, unsafe { rb_zjit_call_threshold }.into());
+    cmp(cb, W10, W11);
+    branch(cb, Some(Condition::NE), entry_label);
+    call(cb, rb_zjit_baseline_tier_up as *const u8);
+    cb.write_label(entry_label);
 
     // Jump to the instruction where the frame starts
     let mut entries: Vec<u32> = unsafe { iseq.params() }.opt_table_slice().iter().map(|pc| pc.as_u32()).collect();
@@ -109,7 +142,7 @@ pub fn gen_baseline(cb: &mut CodeBlock, iseq: IseqPtr) -> Option<CodePtr> {
     let mut patch_ptrs = vec![];
     let mut insn_idx = 0;
     while insn_idx < iseq_size {
-        let opcode = opcode_at(insn_idx);
+        let opcode = bare_opcode_at(insn_idx);
         let next_idx = insn_idx + insn_len(opcode as usize);
         let continue_label = cb.new_label(format!("continue_{insn_idx}"));
 
@@ -117,7 +150,7 @@ pub fn gen_baseline(cb: &mut CodeBlock, iseq: IseqPtr) -> Option<CodePtr> {
         // TracePoint patches the start of it to jump to exec_label.
         cb.write_label(insn_labels[insn_idx as usize]);
         patch_ptrs.push(cb.get_write_ptr());
-        call(cb, unsafe { rb_zjit_baseline_insn_func(opcode as i32) });
+        call(cb, unsafe { rb_zjit_baseline_insn_func(opcode_at(insn_idx) as i32) });
         if may_change_frame(opcode) {
             cb.label_ref(continue_label, 4, |cb, src_addr, dst_addr| {
                 cbz(cb, X0, InstructionOffset::from_insns(((dst_addr - src_addr) / 4 + 1) as i32));
@@ -175,7 +208,7 @@ pub fn gen_baseline(cb: &mut CodeBlock, iseq: IseqPtr) -> Option<CodePtr> {
     // Let TracePoint patch the instructions to run in C, which runs trace_* instructions
     let mut version = IseqVersion::new(iseq);
     unsafe { version.as_mut() }.status = IseqStatus::Compiled(IseqCodePtrs { start_ptr, jit_entry_ptrs: vec![] });
-    get_or_create_iseq_payload(iseq).versions.push(version);
+    payload.baseline = Some(version);
     for patch_ptr in patch_ptrs {
         track_no_trace_point_assumption(patch_ptr, exec_ptr, version);
     }

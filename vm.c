@@ -561,6 +561,12 @@ zjit_compile(rb_execution_context_t *ec)
         // to zjit_* instructions to profile these instructions.
         if (body->jit_entry_calls == rb_zjit_profile_threshold) {
             rb_zjit_profile_enable(iseq);
+
+            // With --zjit-baseline, compile the ISEQ with the baseline compiler, which
+            // profiles instructions and compiles the ISEQ again at call-threshold.
+            if (rb_zjit_baseline_p) {
+                rb_zjit_compile_iseq(iseq, ec, false);
+            }
         }
 
         // At call-threshold, compile the ISEQ with ZJIT.
@@ -749,6 +755,22 @@ const void *
 rb_zjit_baseline_insn_func(int opcode)
 {
     return zjit_insn_func_table[opcode];
+}
+
+/* Return the call counter that baseline code increments */
+unsigned int *
+rb_zjit_baseline_calls_ptr(const rb_iseq_t *iseq)
+{
+    return &ISEQ_BODY(iseq)->jit_entry_calls;
+}
+
+/* Compile the ISEQ of the current frame with the HIR compiler */
+void
+rb_zjit_baseline_tier_up(rb_execution_context_t *ec, rb_control_frame_t *cfp)
+{
+    if (rb_zjit_compiling_p) {
+        rb_zjit_compile_iseq(CFP_ISEQ(cfp), ec, false);
+    }
 }
 
 /* Handle a non-NULL control frame returned by an instruction function. Return the

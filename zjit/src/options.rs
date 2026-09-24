@@ -29,6 +29,9 @@ pub type NumExits = u32;
 /// Default --zjit-call-threshold. This should be large enough to avoid compiling
 /// warmup code, but small enough to perform well on micro-benchmarks.
 pub const DEFAULT_CALL_THRESHOLD: CallThreshold = 30;
+
+/// Default number of calls to run the baseline code before compiling with the HIR compiler
+const DEFAULT_BASELINE_CALLS: CallThreshold = 100;
 pub type CallThreshold = u32;
 
 /// Default --zjit-inline-threshold
@@ -66,6 +69,13 @@ pub static mut rb_zjit_profile_threshold: CallThreshold = DEFAULT_CALL_THRESHOLD
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
 pub static mut rb_zjit_call_threshold: CallThreshold = DEFAULT_CALL_THRESHOLD;
+
+/// True if --zjit-baseline is enabled. The interpreter compiles an ISEQ with the baseline
+/// compiler at rb_zjit_profile_threshold, and the baseline code compiles it with the HIR
+/// compiler at rb_zjit_call_threshold.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static mut rb_zjit_baseline_p: bool = false;
 
 /// ZJIT command-line options. This is set before rb_zjit_init() sets
 /// ZJITState so that we can query some options while loading builtins.
@@ -106,8 +116,8 @@ pub struct Options {
     /// Turn off the HIR optimizer
     pub disable_hir_opt: bool,
 
-    /// Compile with the baseline compiler instead of the HIR compiler
-    pub baseline: bool,
+    /// Compile with the baseline compiler first, and then with the HIR compiler after this many calls
+    pub baseline: Option<CallThreshold>,
 
     /// Dump initial High-level IR before optimization
     pub dump_hir_init: Option<DumpHIR>,
@@ -218,7 +228,7 @@ impl Default for Options {
             debug: false,
             disable: false,
             disable_hir_opt: false,
-            baseline: false,
+            baseline: None,
             dump_hir_init: None,
             dump_hir_opt: None,
             dump_hir_file: None,
@@ -557,7 +567,11 @@ fn parse_option(str_ptr: *const std::os::raw::c_char) -> Option<()> {
 
         ("disable-hir-opt", "") => options.disable_hir_opt = true,
 
-        ("baseline", "") => options.baseline = true,
+        ("baseline", "") => options.baseline = Some(DEFAULT_BASELINE_CALLS),
+        ("baseline", _) => match opt_val.parse() {
+            Ok(n) => options.baseline = Some(n),
+            Err(_) => return None,
+        },
 
         // --zjit-dump-hir dumps the actual input to the codegen, which is currently the same as --zjit-dump-hir-opt.
         ("dump-hir" | "dump-hir-opt", "") => options.dump_hir_opt = Some(DumpHIR::WithoutSnapshot),

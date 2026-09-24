@@ -65,7 +65,7 @@ pub extern "C" fn rb_zjit_iseq_free(iseq: IseqPtr) {
 
     // Clear IseqVersion references. Patch points may hold raw pointers to them, so
     // they have to outlive the ISEQ. They're dropped when the assumption is broken.
-    for &version in payload.versions.iter() {
+    for &version in payload.versions.iter().chain(payload.baseline.iter()) {
         unsafe { (*version.as_ptr()).iseq = null() };
     }
 
@@ -143,7 +143,7 @@ fn iseq_update_references(payload: &mut IseqPayload) {
         }
     });
 
-    for &version in payload.versions.iter() {
+    for &version in payload.versions.iter().chain(payload.baseline.iter()) {
         iseq_version_update_references(version);
     }
 }
