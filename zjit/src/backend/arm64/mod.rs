@@ -1738,22 +1738,26 @@ impl Assembler {
         }
 
         trace_compile_phase("emit", || {
-            // Create label instances in the code block
-            for (idx, name) in asm.label_names.iter().enumerate() {
-                let label = cb.new_label(*name);
-                assert_eq!(label, Label(idx));
-            }
+            // place_code() may run this more than once to find a free chunk the code fits in
+            let (start_ptr, gc_offsets) = cb.place_code(|cb| {
+                // Create label instances in the code block
+                for (idx, name) in asm.label_names.iter().enumerate() {
+                    let label = cb.new_label(*name);
+                    assert_eq!(label, Label(idx));
+                }
 
-            let start_ptr = cb.get_write_ptr();
-            let gc_offsets = asm.arm64_emit(cb).inspect_err(|_| cb.clear_labels())?;
-            assert!(!cb.has_dropped_bytes(), "emit should not drop bytes without error");
+                let start_ptr = cb.get_write_ptr();
+                let gc_offsets = asm.arm64_emit(cb).inspect_err(|_| cb.clear_labels())?;
+                assert!(!cb.has_dropped_bytes(), "emit should not drop bytes without error");
 
-            cb.link_labels().or(Err(CompileError::LabelLinkingFailure))?;
+                cb.link_labels().or(Err(CompileError::LabelLinkingFailure))?;
 
-            trace_compile_phase("invalidate_icache", || {
-                // Invalidate icache for newly written out region so we don't run stale code.
-                unsafe { rb_jit_icache_invalidate(start_ptr.raw_ptr(cb) as _, cb.get_write_ptr().raw_ptr(cb) as _) };
-            });
+                trace_compile_phase("invalidate_icache", || {
+                    // Invalidate icache for newly written out region so we don't run stale code.
+                    unsafe { rb_jit_icache_invalidate(start_ptr.raw_ptr(cb) as _, cb.get_write_ptr().raw_ptr(cb) as _) };
+                });
+                Ok((start_ptr, gc_offsets))
+            })?;
 
             if crate::state::ZJITState::has_instance() {
                 crate::stats::incr_counter_by(crate::stats::Counter::total_native_stack_bytes, (asm.stack_state.stack_slot_count() * (VALUE_BITS as usize)).try_into().unwrap());

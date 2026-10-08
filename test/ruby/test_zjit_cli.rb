@@ -379,6 +379,88 @@ class TestZJITCLI < Test::Unit::TestCase
     RUBY
   end
 
+  CODE_GC_PRELUDE = <<~RUBY
+    def minor_gcs(n) = n.times { GC.start(full_mark: false) }
+    $churn = 0
+    # Compile fresh methods so that collections run and reuse freed memory
+    def churn
+      20.times do
+        $churn += 1
+        eval "def churn\#{$churn}(x) = [x, \#{$churn}].sum + \#{$churn}"
+        3.times { send(:"churn\#{$churn}", 1) }
+      end
+    end
+  RUBY
+
+  def test_code_gc_frees_and_reuses_cold_code
+    assert_runs '[true, true, true]', CODE_GC_PRELUDE + <<~RUBY, call_threshold: 2, extra_args: ['--zjit-code-gc=1']
+      50.times { |i| eval "def cold\#{i}(x) = x + \#{i}" }
+      50.times { |i| 3.times { send(:"cold\#{i}", 1) } }
+      4.times { minor_gcs(2); churn }
+      stats = RubyVM::ZJIT.stats
+      # Freed methods get recompiled and still work
+      works = (0...50).all? { |i| 3.times.all? { send(:"cold\#{i}", 1) == 1 + i } }
+      [stats[:code_gc_freed_iseq_count] >= 50, stats[:code_gc_reused_bytes] > 0, works]
+    RUBY
+  end
+
+  def test_code_gc_keeps_code_on_the_stack
+    assert_runs '[13, 21, 44]', CODE_GC_PRELUDE + <<~RUBY, call_threshold: 2, extra_args: ['--zjit-code-gc=1']
+      def leaf(x) = x + 1
+
+      # A JIT frame (with an inlined callee frame) that stays on the stack
+      def inlined_callee(n)
+        r = 0
+        n.times { minor_gcs(2); churn; r = leaf(r) }
+        r
+      end
+      def long_runner(n)
+        a = inlined_callee(n)
+        a + leaf(a)
+      end
+      3.times { long_runner(1) }
+      a = long_runner(6)
+
+      # A JIT frame on a suspended fiber
+      def fiber_body
+        x = 10
+        Fiber.yield x
+        x + leaf(x)
+      end
+      3.times { Fiber.new { fiber_body }.tap(&:resume).resume }
+      f = Fiber.new { fiber_body }
+      f.resume
+      4.times { minor_gcs(2); churn }
+      b = f.resume
+
+      # A JIT-to-JIT callee freed while its caller is on the stack
+      def callee(x) = x * 2
+      def caller_loop(phase)
+        s = callee(1)
+        4.times { minor_gcs(2); churn } if phase
+        s + callee(21)
+      end
+      3.times { caller_loop(false) }
+      c = caller_loop(true)
+
+      [a, b, c]
+    RUBY
+  end
+
+  def test_code_gc_forgets_patch_points_of_freed_code
+    assert_runs 'true', CODE_GC_PRELUDE + <<~RUBY, call_threshold: 2, extra_args: ['--zjit-code-gc=1']
+      eval "def plus(a, b) = a + b"
+      3.times { plus(1, 2) }
+      4.times { minor_gcs(2); churn }
+      # Invalidating the freed code's BOP assumption must not patch reused memory
+      class Integer
+        alias_method :orig_plus, :+
+        def +(o) = orig_plus(o)
+      end
+      (1..$churn).all? { |i| send(:"churn\#{i}", 1) == 1 + i + i }
+    RUBY
+  end
+
   private
 
   # Assert that every method call in `test_script` can be compiled by ZJIT

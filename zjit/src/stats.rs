@@ -164,6 +164,14 @@ make_counters! {
         gc_time_ns,
         invalidation_time_ns,
 
+        code_gc_count,
+        code_gc_time_ns,
+        code_gc_freed_iseq_count,
+        code_gc_freed_version_count,
+        code_gc_freed_bytes,
+        code_gc_reused_bytes,
+        code_gc_recompiled_iseq_count,
+
         compiled_side_exit_count,
         side_exit_size_bytes,
         compile_side_exit_time_ns,
@@ -854,6 +862,9 @@ pub extern "C" fn rb_zjit_stats(_ec: EcPtr, _self: VALUE, target_key: VALUE) -> 
     let code_region_bytes = ZJITState::get_code_block().mapped_region_size();
     set_stat_usize!(hash, "jit_frame_region_bytes", jit_frame_region_bytes);
     set_stat_usize!(hash, "code_region_bytes", code_region_bytes);
+    set_stat_usize!(hash, "code_frontier_bytes", ZJITState::get_code_block().get_write_pos());
+    set_stat_usize!(hash, "code_free_bytes", ZJITState::get_code_block().free_code_bytes());
+    set_stat_usize!(hash, "code_free_chunks", ZJITState::get_code_block().free_code_chunks());
     set_stat_usize!(hash, "zjit_alloc_bytes", zjit_alloc_bytes());
     set_stat_usize!(hash, "total_mem_bytes", code_region_bytes + jit_frame_region_bytes + zjit_alloc_bytes());
 

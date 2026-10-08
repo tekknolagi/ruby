@@ -3934,6 +3934,9 @@ rb_execution_context_mark(const rb_execution_context_t *ec)
             if (CFP_ZJIT_FRAME_P(cfp)) {
                 const zjit_jit_frame_t *jit_frame = CFP_ZJIT_FRAME(cfp);
                 rb_gc_mark_movable((VALUE)jit_frame->iseq);
+                // Tell ZJIT's code GC that the code this frame runs in is live.
+                // This reads the JITFrame metadata only; it does not materialize.
+                rb_zjit_mark_frame_on_stack(jit_frame);
                 // materialize_block_code means cfp->block_code is lazy and may
                 // still contain stale data from a previous frame. Otherwise it
                 // was initialized by ZJIT and may have been written later by

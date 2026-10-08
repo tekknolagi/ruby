@@ -1266,18 +1266,21 @@ impl Assembler {
         }
 
         trace_compile_phase("emit", || {
-            // Create label instances in the code block
-            for (idx, name) in asm.label_names.iter().enumerate() {
-                let label = cb.new_label(*name);
-                assert_eq!(label, Label(idx));
-            }
+            // place_code() may run this more than once to find a free chunk the code fits in
+            cb.place_code(|cb| {
+                // Create label instances in the code block
+                for (idx, name) in asm.label_names.iter().enumerate() {
+                    let label = cb.new_label(*name);
+                    assert_eq!(label, Label(idx));
+                }
 
-            let start_ptr = cb.get_write_ptr();
-            let gc_offsets = asm.x86_emit(cb).inspect_err(|_| cb.clear_labels())?;
-            assert!(!cb.has_dropped_bytes(), "emit should not drop bytes without error");
+                let start_ptr = cb.get_write_ptr();
+                let gc_offsets = asm.x86_emit(cb).inspect_err(|_| cb.clear_labels())?;
+                assert!(!cb.has_dropped_bytes(), "emit should not drop bytes without error");
 
-            cb.link_labels().or(Err(CompileError::LabelLinkingFailure))?;
-            Ok((start_ptr, gc_offsets))
+                cb.link_labels().or(Err(CompileError::LabelLinkingFailure))?;
+                Ok((start_ptr, gc_offsets))
+            })
         })
     }
 }

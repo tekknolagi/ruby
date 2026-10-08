@@ -3002,11 +3002,19 @@ impl Assembler
             }
         });
 
+        // place_code() may have put the code in a free chunk instead of at the frontier
+        let placed = cb.take_last_placed();
+
         #[cfg(feature = "disasm")]
         if let Some(dump_disasm) = crate::options::get_option_ref!(dump_disasm).filter(|_| ret.is_ok()) {
-            let end_addr = cb.get_write_ptr();
+            let (start_addr, end_addr) = match placed {
+                Some(range) => (cb.get_ptr(range.start), cb.get_ptr(range.end)),
+                None => (start_addr, cb.get_write_ptr()),
+            };
             crate::disasm::dump_disasm_addr_range(cb, start_addr, end_addr, dump_disasm);
         }
+        #[cfg(not(feature = "disasm"))]
+        let _ = placed;
         ret
     }
 

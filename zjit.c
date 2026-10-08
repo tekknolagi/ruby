@@ -65,6 +65,7 @@ const zjit_jit_frame_t rb_zjit_c_frame = (zjit_jit_frame_t) {
     .pc = 0,
     .iseq = 0,
     .materialize_block_code = false,
+    .owner = 0,
 };
 
 #if !defined(_WIN32) && defined(MAP_ANONYMOUS)

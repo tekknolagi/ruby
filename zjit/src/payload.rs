@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::ops::Range;
 use std::ptr::NonNull;
 use crate::codegen::IseqCallRef;
 use crate::options::{get_option, NumExits};
@@ -27,6 +28,27 @@ pub struct IseqPayload {
     pub self_is_heap_object: bool,
     /// Number of recompile exits before invalidating the current version. See `exit_recompile`.
     pub num_exits_until_invalidate: NumExits,
+    /// Bookkeeping for code GC. See [crate::code_gc].
+    pub code_gc: CodeGCInfo,
+}
+
+/// Per-ISEQ state for [crate::code_gc].
+#[derive(Debug, Default)]
+pub struct CodeGCInfo {
+    /// Set to 1 by every JIT entry point of this ISEQ's code (one byte store emitted by
+    /// `gen_entry_point` when --zjit-code-gc is on). Cleared when a GC finishes marking.
+    /// Written by machine code, so only access it with volatile reads/writes.
+    pub entered: u32,
+    /// Number of minor GCs that finished without any entry into this ISEQ's code.
+    pub age: u32,
+    /// rb_gc_count() of the last GC whose stack scan found a frame running this ISEQ's code.
+    pub on_stack_gc_count: usize,
+    /// True while this payload is in the code GC registry, i.e. it has versions.
+    pub registered: bool,
+    /// How many times code GC freed this ISEQ's code
+    pub times_freed: u32,
+    /// rb_gc_count() when code GC last freed this ISEQ's code
+    pub freed_at_gc_count: usize,
 }
 
 impl IseqPayload {
@@ -37,6 +59,7 @@ impl IseqPayload {
             was_invalidated_for_singleton_class_creation: false,
             self_is_heap_object: false,
             num_exits_until_invalidate: get_option!(num_exits_until_invalidate),
+            code_gc: CodeGCInfo::default(),
         }
     }
 }
@@ -58,6 +81,13 @@ pub struct IseqVersion {
 
     /// JIT-to-JIT calls to the ISEQ. The IseqPayload's ISEQ is the callee of it.
     pub incoming: Vec<IseqCallRef>,
+
+    /// Code ranges (positions in the CodeBlock) owned by this version: the function body
+    /// and the function stubs of its outgoing calls. Freed together by code GC.
+    pub code_ranges: Vec<Range<usize>>,
+
+    /// JITFrames allocated while compiling this version. Their `owner` is this version.
+    pub jit_frames: Vec<*mut JITFrame>,
 }
 
 /// We use a raw pointer instead of Rc to save space for refcount
@@ -77,6 +107,8 @@ impl IseqVersion {
             gc_offsets: vec![],
             outgoing: vec![],
             incoming: vec![],
+            code_ranges: vec![],
+            jit_frames: vec![],
         };
         let version_ptr = Box::into_raw(Box::new(version));
         NonNull::new(version_ptr).expect("no null from Box")

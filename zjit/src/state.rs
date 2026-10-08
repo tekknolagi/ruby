@@ -87,6 +87,9 @@ pub struct ZJITState {
     /// Frame metadata for ISEQ and C calls that are known at compile time
     jit_frames: Vec<*mut JITFrame>,
 
+    /// Code GC registry and state
+    code_gc: crate::code_gc::CodeGC,
+
     /// Bump allocator that serves JITFrame allocations from address space below
     /// INT32_MAX, so that call sites can store frame pointers as 32-bit immediates.
     /// None when the platform cannot provide low memory.
@@ -171,6 +174,7 @@ impl ZJITState {
             iseq_calls_count_pointers: HashMap::new(),
             perfetto_tracer,
             jit_frames: vec![],
+            code_gc: crate::code_gc::CodeGC::default(),
             jit_frame_allocator: JITFrameAllocator::new(),
         };
         unsafe { ZJIT_STATE = Enabled(zjit_state); }
@@ -213,6 +217,11 @@ impl ZJITState {
 
     pub fn get_jit_frames() -> &'static mut Vec<*mut JITFrame> {
         &mut ZJITState::get_instance().jit_frames
+    }
+
+    /// Get a mutable reference to the code GC state
+    pub fn get_code_gc() -> &'static mut crate::code_gc::CodeGC {
+        &mut ZJITState::get_instance().code_gc
     }
 
     /// Get a mutable reference to the JITFrame allocator

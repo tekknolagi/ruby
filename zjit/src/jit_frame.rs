@@ -44,6 +44,13 @@ impl JITFrameAllocator {
         self.virt_mem.mapped_region_size()
     }
 
+    /// Whether a pointer was allocated from this arena
+    fn contains(&self, ptr: *const u8) -> bool {
+        let start = self.virt_mem.start_ptr().raw_ptr(&self.virt_mem);
+        let end = self.virt_mem.virtual_end_ptr().raw_ptr(&self.virt_mem);
+        (start..end).contains(&ptr)
+    }
+
     /// Bump-allocate `layout` from the arena, or return null when it's full.
     fn try_alloc(&mut self, layout: Layout) -> *mut u8 {
         // The region start is page-aligned, so aligning the offset aligns the pointer.
@@ -82,12 +89,7 @@ impl JITFrame {
         materialize_block_code: bool,
         stack_size: usize,
     ) -> *const Self {
-        // JITFrame ends with a flexible stack[] array, so allocate enough
-        // space for the fixed fields plus the requested stack map entries.
-        let frame_size = size_of::<JITFrame>()
-            .checked_add(stack_size.checked_mul(size_of::<VALUE>()).unwrap())
-            .unwrap();
-        let layout = Layout::from_size_align(frame_size, align_of::<JITFrame>()).unwrap();
+        let layout = Self::layout(stack_size);
         // Prefer the low-address arena so that call sites can store this pointer
         // as a 32-bit immediate. Falling back to the heap only costs code size.
         let mut raw_ptr = match ZJITState::get_jit_frame_allocator() {
@@ -102,17 +104,45 @@ impl JITFrame {
             incr_counter_by(Counter::jit_frame_heap_bytes, layout.size() as u64);
         }
 
+        // Code GC: the frame runs the code of the version being compiled
+        let owner = crate::code_gc::compiling_version();
         unsafe {
             ptr::write(raw_ptr, JITFrame {
                 pc,
                 iseq,
                 materialize_block_code,
+                owner: owner.map_or(ptr::null_mut(), |version| version.as_ptr().cast()),
                 stack_size: stack_size.try_into().unwrap(),
                 stack: __IncompleteArrayField::new(),
             });
         }
         ZJITState::get_jit_frames().push(raw_ptr);
+        if let Some(mut version) = owner {
+            unsafe { version.as_mut() }.jit_frames.push(raw_ptr);
+        }
         raw_ptr as *const _
+    }
+
+    /// Memory layout of a JITFrame with `stack_size` stack map entries
+    fn layout(stack_size: usize) -> Layout {
+        // JITFrame ends with a flexible stack[] array, so allocate enough
+        // space for the fixed fields plus the requested stack map entries.
+        let frame_size = size_of::<JITFrame>()
+            .checked_add(stack_size.checked_mul(size_of::<VALUE>()).unwrap())
+            .unwrap();
+        Layout::from_size_align(frame_size, align_of::<JITFrame>()).unwrap()
+    }
+
+    /// Free a JITFrame that is no longer referenced by any code or stack (code GC). The
+    /// caller must have removed it from ZJITState's jit_frames already. JITFrames from the
+    /// low-address arena can't be returned to its bump allocator, so they are leaked.
+    pub fn free(jit_frame: *mut JITFrame) {
+        let in_arena = ZJITState::get_jit_frame_allocator()
+            .is_some_and(|arena| arena.contains(jit_frame as *const u8));
+        if !in_arena {
+            let layout = Self::layout(unsafe { (*jit_frame).stack_size } as usize);
+            unsafe { std::alloc::dealloc(jit_frame as *mut u8, layout) };
+        }
     }
 
     /// Create a JITFrame for an ISEQ frame.

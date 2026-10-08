@@ -130,6 +130,29 @@ impl Invariants {
         self.no_singleton_class_patch_points.remove(&klass);
     }
 
+    /// Forget every patch point that lives in a given version's code, because code GC is
+    /// freeing that code. Invalidation must never write into freed (possibly reused) memory.
+    pub fn forget_version(&mut self, version: IseqVersionRef) {
+        fn retain_set(set: &mut HashSet<PatchPoint>, version: IseqVersionRef) {
+            set.retain(|patch_point| patch_point.version != version);
+        }
+        fn retain_map<K: Eq + std::hash::Hash>(map: &mut HashMap<K, HashSet<PatchPoint>>, version: IseqVersionRef) {
+            map.retain(|_, set| {
+                retain_set(set, version);
+                !set.is_empty()
+            });
+        }
+        retain_map(&mut self.no_ep_escape_iseq_patch_points, version);
+        retain_map(&mut self.bop_patch_points, version);
+        retain_map(&mut self.cme_patch_points, version);
+        retain_map(&mut self.constant_state_patch_points, version);
+        retain_map(&mut self.no_singleton_class_patch_points, version);
+        retain_set(&mut self.no_trace_point_patch_points, version);
+        retain_set(&mut self.no_newobj_hook_patch_points, version);
+        retain_set(&mut self.single_ractor_patch_points, version);
+        retain_set(&mut self.root_box_patch_points, version);
+    }
+
     /// Update ISEQ references in Invariants::no_ep_escape_iseq_patch_points
     fn update_no_ep_escape_iseq_patch_points(&mut self) {
         let updated = std::mem::take(&mut self.no_ep_escape_iseq_patch_points)

@@ -2100,6 +2100,7 @@ pub struct zjit_jit_frame {
     pub pc: *const VALUE,
     pub iseq: *const rb_iseq_t,
     pub materialize_block_code: bool,
+    pub owner: *mut ::std::os::raw::c_void,
     pub stack_size: u32,
     pub stack: __IncompleteArrayField<VALUE>,
 }

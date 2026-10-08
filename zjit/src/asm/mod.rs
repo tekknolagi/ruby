@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::cell::RefCell;
 use std::mem;
 use crate::state::rb_zjit_compiling_p;
+use crate::stats::CompileError;
 use crate::virtualmem::*;
 
 // Lots of manual vertical alignment in there that rustfmt doesn't handle well.
@@ -94,7 +95,34 @@ pub struct CodeBlock {
     // for example, when there is not enough space or when a jump
     // target is too far away.
     dropped_bytes: bool,
+
+    /// Writes at or past this position are dropped. Equal to `mem_size` except while
+    /// [Self::place_code] is trying to fit code into a free chunk.
+    write_limit: usize,
+
+    /// Free chunks of previously-used code memory below the frontier, as `start => end`
+    /// (exclusive) positions. Chunks never overlap or touch: [Self::free_code] coalesces
+    /// neighbours, and a chunk that reaches the frontier lowers the frontier instead.
+    ///
+    /// The frontier (the bump pointer) is `write_pos` whenever no placement or
+    /// [Self::with_write_ptr] is in progress.
+    free_chunks: BTreeMap<usize, usize>,
+
+    /// When Some, [Self::place_code] allocates from `free_chunks` before the frontier and
+    /// logs every range it hands out here, so that the code can be freed with its owner.
+    owned_allocs: Option<Vec<Range<usize>>>,
+
+    /// The range written by the last [Self::place_code], for disassembly dumps.
+    last_placed: Option<Range<usize>>,
 }
+
+/// Free chunks smaller than this are not worth keeping track of. A placement that would
+/// leave a smaller tail takes the whole chunk instead.
+const MIN_FREE_CHUNK_BYTES: usize = 32;
+
+/// How many free chunks [CodeBlock::place_code] tries (smallest first) before falling back
+/// to the largest chunk and then the frontier. Each attempt re-runs the emitter.
+const MAX_PLACEMENT_ATTEMPTS: usize = 8;
 
 impl CodeBlock {
     /// Make a new CodeBlock
@@ -110,6 +138,10 @@ impl CodeBlock {
             keep_comments,
             asm_comments: BTreeMap::new(),
             dropped_bytes: false,
+            write_limit: mem_size,
+            free_chunks: BTreeMap::new(),
+            owned_allocs: None,
+            last_placed: None,
         }
     }
 
@@ -168,6 +200,9 @@ impl CodeBlock {
         // Temporarily update the write_pos. Ignore the dropped_bytes flag at the old address.
         let old_write_pos = self.write_pos;
         let old_dropped_bytes = self.dropped_bytes;
+        // Rewriting existing code never allocates, so suspend placement while we do it.
+        let old_owned_allocs = self.owned_allocs.take();
+        let old_write_limit = mem::replace(&mut self.write_limit, self.mem_size);
         self.set_write_ptr(code_ptr);
         self.dropped_bytes = false;
 
@@ -180,6 +215,8 @@ impl CodeBlock {
         // Restore the original write_pos and dropped_bytes flag.
         self.dropped_bytes = old_dropped_bytes;
         self.write_pos = old_write_pos;
+        self.owned_allocs = old_owned_allocs;
+        self.write_limit = old_write_limit;
         ret
     }
 
@@ -190,6 +227,11 @@ impl CodeBlock {
 
     /// Write a single byte at the current position.
     pub fn write_byte(&mut self, byte: u8) {
+        if self.write_pos >= self.write_limit {
+            // Out of room in the chunk place_code() is trying to fill
+            self.dropped_bytes = true;
+            return;
+        }
         let write_ptr = self.get_write_ptr();
         // TODO: check has_capacity()
         if self.mem_block.borrow_mut().write_byte(write_ptr, byte).is_ok() {
@@ -238,6 +280,17 @@ impl CodeBlock {
         self.dropped_bytes
     }
 
+    /// Forget that we ran out of memory, e.g. because code GC freed some.
+    pub fn clear_dropped_bytes(&mut self) {
+        self.dropped_bytes = false;
+    }
+
+    /// True if there's no room for new code: the frontier can't grow and the free list
+    /// is empty.
+    pub fn out_of_memory(&self) -> bool {
+        self.dropped_bytes && self.free_chunks.is_empty()
+    }
+
     /// Set dropped_bytes to false if the current zjit_alloc_bytes() + code_region_size
     /// + page_size is below --zjit-mem-size.
     pub fn update_dropped_bytes(&mut self) {
@@ -247,6 +300,174 @@ impl CodeBlock {
             // Memory is available again, so let the interpreter resume
             // triggering compilation.
             unsafe { rb_zjit_compiling_p = true; }
+        }
+    }
+
+    /// Start logging the code ranges [Self::place_code] allocates, so they can be given
+    /// back with [Self::free_code] when their owner (an ISEQ version) dies. Returns the
+    /// previous log, which must be passed to [Self::end_owned_allocs].
+    pub fn begin_owned_allocs(&mut self) -> Option<Vec<Range<usize>>> {
+        self.owned_allocs.replace(vec![])
+    }
+
+    /// Stop logging allocations and return the ranges allocated since the matching
+    /// [Self::begin_owned_allocs].
+    pub fn end_owned_allocs(&mut self, previous: Option<Vec<Range<usize>>>) -> Vec<Range<usize>> {
+        mem::replace(&mut self.owned_allocs, previous).expect("end_owned_allocs without begin_owned_allocs")
+    }
+
+    /// Emit one unit of code (one `Assembler::compile`) somewhere in the code region.
+    ///
+    /// Outside of an owned-allocation session this just emits at the frontier, as ZJIT
+    /// always has. Inside one, this is a deliberately simple malloc: we don't know the
+    /// size of the code up front and the emitter is not relocatable, so we try free chunks
+    /// smallest-first and re-run `emit` until the code fits (best fit by trial), then fall
+    /// back to the frontier. `emit` must be re-runnable and must not commit side effects
+    /// unless it succeeds; the backends' emit phase qualifies since PosMarkers only fire
+    /// on success. Placement time is traded for space.
+    pub fn place_code<T>(&mut self, mut emit: impl FnMut(&mut CodeBlock) -> Result<T, CompileError>) -> Result<T, CompileError> {
+        let frontier = self.write_pos;
+        if self.owned_allocs.is_none() || self.free_chunks.is_empty() {
+            let result = emit(self);
+            if result.is_ok() {
+                self.last_placed = Some(frontier..self.write_pos);
+                if let Some(log) = self.owned_allocs.as_mut() {
+                    log.push(frontier..self.write_pos);
+                }
+            }
+            return result;
+        }
+
+        // Candidate chunks: smallest first, capped, plus the largest one as a last resort.
+        let mut candidates: Vec<(usize, usize)> = self.free_chunks.iter().map(|(&start, &end)| (start, end)).collect();
+        candidates.sort_by_key(|&(start, end)| (end - start, start));
+        let largest = *candidates.last().unwrap();
+        candidates.truncate(MAX_PLACEMENT_ATTEMPTS);
+        if candidates.last() != Some(&largest) {
+            candidates.push(largest);
+        }
+
+        let saved_dropped_bytes = self.dropped_bytes;
+        let mut min_size = 0;
+        for (start, end) in candidates {
+            if end - start < min_size {
+                continue;
+            }
+            self.write_pos = start;
+            self.write_limit = end;
+            self.dropped_bytes = false;
+            let result = emit(self);
+            let used_end = self.write_pos;
+            let overflowed = self.dropped_bytes;
+
+            // Go back to the frontier no matter what happened
+            self.write_pos = frontier;
+            self.write_limit = self.mem_size;
+            self.dropped_bytes = saved_dropped_bytes;
+
+            match result {
+                Ok(value) if !overflowed => {
+                    // Take the chunk and give back the tail if it's big enough to matter
+                    self.free_chunks.remove(&start);
+                    let used = if end - used_end >= MIN_FREE_CHUNK_BYTES {
+                        self.free_chunks.insert(used_end, end);
+                        start..used_end
+                    } else {
+                        start..end
+                    };
+                    if crate::state::ZJITState::has_instance() {
+                        crate::stats::incr_counter_by(crate::stats::Counter::code_gc_reused_bytes, (used.end - used.start) as u64);
+                    }
+                    self.last_placed = Some(start..used_end);
+                    self.owned_allocs.as_mut().unwrap().push(used);
+                    return Ok(value);
+                }
+                Ok(_) | Err(CompileError::OutOfMemory) => {
+                    // Didn't fit. The code is bigger than this chunk, so skip anything smaller.
+                    self.remove_comments_in(start..end);
+                    min_size = end - start + 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        // Nothing in the free list fits. Bump allocate.
+        let result = emit(self);
+        if result.is_ok() {
+            self.last_placed = Some(frontier..self.write_pos);
+            self.owned_allocs.as_mut().unwrap().push(frontier..self.write_pos);
+        }
+        result
+    }
+
+    /// Range written by the last successful [Self::place_code], if any.
+    pub fn take_last_placed(&mut self) -> Option<Range<usize>> {
+        self.last_placed.take()
+    }
+
+    /// Return a range previously handed out by [Self::place_code] to the free list. The
+    /// caller guarantees nothing will execute, patch, or point into it anymore.
+    pub fn free_code(&mut self, range: Range<usize>) {
+        assert!(range.start <= range.end && range.end <= self.write_pos, "freeing code past the frontier: {range:?}");
+        if range.is_empty() {
+            return;
+        }
+
+        // Make stray jumps into freed code trap instead of running stale or reused code.
+        let trap_byte = if cfg!(target_arch = "x86_64") { 0x1E } else { 0x00 };
+        {
+            let mut mem_block = self.mem_block.borrow_mut();
+            for pos in range.clone() {
+                let ptr = mem_block.start_ptr().add_bytes(pos);
+                let _ = mem_block.write_byte(ptr, trap_byte);
+            }
+        }
+        self.remove_comments_in(range.clone());
+
+        // Insert, coalescing with neighbours
+        let (mut start, mut end) = (range.start, range.end);
+        if let Some((&prev_start, &prev_end)) = self.free_chunks.range(..start).next_back() {
+            assert!(prev_end <= start, "double free of code: {range:?} overlaps {prev_start}..{prev_end}");
+            if prev_end == start {
+                self.free_chunks.remove(&prev_start);
+                start = prev_start;
+            }
+        }
+        if let Some((&next_start, _)) = self.free_chunks.range(start..).next() {
+            assert!(next_start >= end, "double free of code: {range:?} overlaps chunk at {next_start}");
+        }
+        if let Some(next_end) = self.free_chunks.remove(&end) {
+            end = next_end;
+        }
+
+        if end == self.write_pos {
+            // The chunk reaches the frontier: lower the frontier instead.
+            self.write_pos = start;
+        } else {
+            self.free_chunks.insert(start, end);
+        }
+    }
+
+    /// Total bytes in the free list
+    pub fn free_code_bytes(&self) -> usize {
+        self.free_chunks.iter().map(|(start, end)| end - start).sum()
+    }
+
+    /// Number of chunks in the free list
+    pub fn free_code_chunks(&self) -> usize {
+        self.free_chunks.len()
+    }
+
+    /// Drop assembly comments attached to addresses in a given range of positions.
+    fn remove_comments_in(&mut self, range: Range<usize>) {
+        if self.asm_comments.is_empty() {
+            return;
+        }
+        let start = self.get_ptr(range.start).raw_addr(self);
+        let end = self.get_ptr(range.end).raw_addr(self);
+        let doomed: Vec<usize> = self.asm_comments.range(start..end).map(|(&addr, _)| addr).collect();
+        for addr in doomed {
+            self.asm_comments.remove(&addr);
         }
     }
 
@@ -497,6 +718,58 @@ mod tests
 
         assert_eq!(uimm_num_bits((u32::MAX as u64) + 1), 64);
         assert_eq!(uimm_num_bits(u64::MAX), 64);
+    }
+
+    /// Emitter for place_code() tests that writes `n` nops
+    fn emit_nops(n: usize) -> impl FnMut(&mut CodeBlock) -> Result<(), CompileError> {
+        move |cb| {
+            for _ in 0..n {
+                cb.write_byte(0x90);
+            }
+            if cb.has_dropped_bytes() { Err(CompileError::OutOfMemory) } else { Ok(()) }
+        }
+    }
+
+    #[test]
+    fn test_code_free_list() {
+        let mut cb = CodeBlock::new_dummy();
+        let prev = cb.begin_owned_allocs();
+        for n in [100, 200, 300, 400] {
+            cb.place_code(emit_nops(n)).unwrap();
+        }
+        assert_eq!(cb.end_owned_allocs(prev), vec![0..100, 100..300, 300..600, 600..1000]);
+
+        // A free chunk at the frontier lowers the frontier instead
+        cb.free_code(100..300);
+        cb.free_code(600..1000);
+        assert_eq!(cb.get_write_pos(), 600);
+        assert_eq!((cb.free_code_chunks(), cb.free_code_bytes()), (1, 200));
+
+        let prev = cb.begin_owned_allocs();
+        cb.place_code(emit_nops(150)).unwrap(); // fits the 200-byte chunk, leaving a 50-byte tail
+        cb.place_code(emit_nops(250)).unwrap(); // fits nothing in the free list
+        cb.place_code(emit_nops(40)).unwrap();  // fits the tail exactly enough to take all of it
+        assert_eq!(cb.end_owned_allocs(prev), vec![100..250, 600..850, 250..300]);
+        assert_eq!(cb.free_code_bytes(), 0);
+
+        // Best fit: the smallest chunk that fits wins (and the 10-byte tail isn't kept)
+        cb.free_code(0..100);
+        cb.free_code(300..600);
+        let prev = cb.begin_owned_allocs();
+        cb.place_code(emit_nops(90)).unwrap();
+        assert_eq!(cb.end_owned_allocs(prev), vec![0..100]);
+
+        // Neighbours coalesce
+        cb.free_code(0..100);
+        cb.free_code(100..250);
+        cb.free_code(250..300);
+        assert_eq!((cb.free_code_chunks(), cb.free_code_bytes()), (1, 600));
+
+        // Without an owned-allocation session, code goes to the frontier as before
+        let frontier = cb.get_write_pos();
+        cb.place_code(emit_nops(10)).unwrap();
+        assert_eq!(cb.get_write_pos(), frontier + 10);
+        assert_eq!(cb.free_code_bytes(), 600);
     }
 
     #[test]

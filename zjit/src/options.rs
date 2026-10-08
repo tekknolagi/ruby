@@ -18,6 +18,9 @@ pub enum PerfMap {
 /// Default maximum number of compiled versions per ISEQ.
 pub const DEFAULT_MAX_VERSIONS: usize = 4;
 
+/// Default number of minor GCs without a call before --zjit-code-gc frees an ISEQ's code
+pub const DEFAULT_CODE_GC_AGE: u32 = 8;
+
 /// Default --zjit-num-profiles
 const DEFAULT_NUM_PROFILES: NumProfiles = 5;
 pub type NumProfiles = u16;
@@ -160,6 +163,14 @@ pub struct Options {
     /// Maximum number of versions per ISEQ
     pub max_versions: usize,
 
+    /// Code GC: free the code of an ISEQ (all versions) once this many minor GCs
+    /// have finished without the ISEQ's code being entered or found on a stack.
+    /// None disables code GC.
+    pub code_gc_age: Option<u32>,
+
+    /// Log code GC frees and recompiles of freed ISEQs to stderr
+    pub code_gc_log: bool,
+
     /// Per-callee size threshold for inlining, measured as the callee's YARV bytecode size
     /// (see `get_iseq_encoded_size`). Callees larger than this are rejected by `should_inline`.
     /// 0 disables inlining entirely.
@@ -233,6 +244,8 @@ impl Default for Options {
             allowed_iseqs: None,
             log_compiled_iseqs: None,
             max_versions: DEFAULT_MAX_VERSIONS,
+            code_gc_age: None,
+            code_gc_log: false,
             inline_threshold: DEFAULT_INLINE_THRESHOLD,
             inline_budget: DEFAULT_INLINE_BUDGET as InlineBudget,
             inline_deny: HashSet::new(),
@@ -462,6 +475,14 @@ fn parse_option(str_ptr: *const std::os::raw::c_char) -> Option<()> {
         ("max-versions", _) => match opt_val.parse() {
             Ok(n) => options.max_versions = n,
             Err(_) => return None,
+        },
+
+        ("code-gc-log", "") => options.code_gc_log = true,
+
+        ("code-gc", "") => options.code_gc_age = Some(DEFAULT_CODE_GC_AGE),
+        ("code-gc", _) => match opt_val.parse::<u32>() {
+            Ok(n) if n >= 1 => options.code_gc_age = Some(n),
+            _ => return None,
         },
 
         ("inline-threshold", _) => match opt_val.parse() {

@@ -34,6 +34,7 @@ mod profile;
 mod invariants;
 mod bitset;
 mod gc;
+mod code_gc;
 mod jit_frame;
 mod payload;
 mod json;

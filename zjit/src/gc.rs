@@ -59,6 +59,9 @@ pub extern "C" fn rb_zjit_iseq_free(iseq: IseqPtr) {
         return;
     }
 
+    // Stop code GC from looking at the payload we're about to drop.
+    crate::code_gc::unregister(payload_ptr);
+
     // Take ownership of the payload and unset it from the ISEQ.
     let payload = unsafe { Box::from_raw(payload_ptr) };
     unsafe { rb_iseq_clear_jit_payload(iseq) };

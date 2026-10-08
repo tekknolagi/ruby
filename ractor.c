@@ -3955,6 +3955,14 @@ rb_ractor_local_storage_ptr_set(rb_ractor_local_key_t key, void *ptr)
 void
 rb_ractor_finish_marking(bool full_mark)
 {
+#if USE_ZJIT
+    /* ZJIT's code GC needs to know when a stack scan has finished. Only a scan that
+     * reached every Ractor's execution contexts counts as complete. */
+    if (rb_zjit_enabled_p) {
+        rb_zjit_gc_finish_marking(full_mark, rb_gc_single_objspace_p() || rb_gc_during_global_gc_p());
+    }
+#endif
+
     /* A freed key's struct may only be released by a collection that purged every
      * Ractor's storage with no other marker running: a global GC, or a single objspace.
      * A local GC also reaches here (gc_marks_finish) and must do nothing. */

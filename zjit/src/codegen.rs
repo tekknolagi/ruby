@@ -17,7 +17,7 @@ use crate::invariants::{
     track_root_box_assumption, track_no_newobj_hook_assumption
 };
 use crate::gc::append_gc_offsets;
-use crate::payload::{IseqCodePtrs, IseqStatus, IseqVersion, IseqVersionRef, JITFrame, get_or_create_iseq_payload};
+use crate::payload::{IseqCodePtrs, IseqStatus, IseqVersion, IseqVersionRef, JITFrame, get_or_create_iseq_payload, get_or_create_iseq_payload_ptr};
 use crate::profile::reset_profiles_remaining;
 use crate::perf;
 use crate::state::{rb_zjit_compiling_p, ZJITState};
@@ -340,7 +340,12 @@ pub fn gen_entry_trampoline(cb: &mut CodeBlock) -> Result<CodePtr, CompileError>
 
 /// Compile an ISEQ into machine code if not compiled yet
 fn gen_iseq(cb: &mut CodeBlock, iseq: IseqPtr, function: Option<&Function>) -> Result<IseqCodePtrs, CompileError> {
+    // Free the code of cold ISEQs if a GC happened since we last checked. This may free
+    // versions of `iseq` itself, so it must come before we look at the payload.
+    crate::code_gc::collect(cb, false);
+
     // Return an existing pointer if it's already compiled
+    let payload_ptr = get_or_create_iseq_payload_ptr(iseq);
     let payload = get_or_create_iseq_payload(iseq);
     let last_status = payload.versions.last().map(|version| &unsafe { version.as_ref() }.status);
     match last_status {
@@ -356,11 +361,20 @@ fn gen_iseq(cb: &mut CodeBlock, iseq: IseqPtr, function: Option<&Function>) -> R
     // Compile the ISEQ. When function is None, this is a lazy compile
     // from a stub hit -- wrap in a trace event covering the full compile.
     let mut version = IseqVersion::new(iseq);
-    let code_ptrs = if function.is_none() {
+    let compile = |cb: &mut CodeBlock, version: IseqVersionRef| if function.is_none() {
         trace_compile_phase(&iseq_get_location(iseq, 0), || gen_iseq_body(cb, iseq, version, function))
     } else {
         gen_iseq_body(cb, iseq, version, function)
     };
+    let mut code_ptrs = compile(cb, version);
+    // If we ran out of memory, free cold code and try once more with a fresh version.
+    // The failed version may own code (e.g. the body fit but a stub didn't) and patch
+    // points, which free_version() takes care of.
+    if matches!(code_ptrs, Err(CompileError::OutOfMemory)) && crate::code_gc::collect(cb, true) > 0 {
+        crate::code_gc::free_version(cb, version);
+        version = IseqVersion::new(iseq);
+        code_ptrs = compile(cb, version);
+    }
     match &code_ptrs {
         Ok(code_ptrs) => {
             unsafe { version.as_mut() }.status = IseqStatus::Compiled(code_ptrs.clone());
@@ -374,16 +388,28 @@ fn gen_iseq(cb: &mut CodeBlock, iseq: IseqPtr, function: Option<&Function>) -> R
         }
     }
     payload.versions.push(version);
+    crate::code_gc::register(payload_ptr);
     code_ptrs
 }
 
 /// Compile an ISEQ into machine code
 fn gen_iseq_body(cb: &mut CodeBlock, iseq: IseqPtr, mut version: IseqVersionRef, function: Option<&Function>) -> Result<IseqCodePtrs, CompileError> {
     // If we ran out of code region, we shouldn't attempt to generate new code.
-    if cb.has_dropped_bytes() {
+    if cb.out_of_memory() {
         return Err(CompileError::OutOfMemory);
     }
 
+    // Log the code ranges we allocate and own the JITFrames we create, so code GC can
+    // free them with the version. Keep them even on failure: some code may have been
+    // written, and patch points may already point into it.
+    let previous_allocs = cb.begin_owned_allocs();
+    let result = crate::code_gc::with_compiling_version(version, || gen_iseq_body_inner(cb, iseq, version, function));
+    let code_ranges = cb.end_owned_allocs(previous_allocs);
+    unsafe { version.as_mut() }.code_ranges.extend(code_ranges);
+    result
+}
+
+fn gen_iseq_body_inner(cb: &mut CodeBlock, iseq: IseqPtr, mut version: IseqVersionRef, function: Option<&Function>) -> Result<IseqCodePtrs, CompileError> {
     // Convert ISEQ into optimized High-level IR if not given
     let function = match function {
         Some(function) => function,
@@ -2859,6 +2885,15 @@ fn gen_entry_point(jit: &mut JITState, asm: &mut Assembler, jit_entry_idx: Optio
     }
     asm.frame_setup(&[]);
 
+    // Code GC: remember that this ISEQ's code was entered. See crate::code_gc.
+    if crate::code_gc::enabled() {
+        let payload = get_or_create_iseq_payload_ptr(jit.iseq());
+        let entered_ptr = unsafe { &raw mut (*payload).code_gc.entered };
+        asm_comment!(asm, "code GC: mark entered");
+        let entered_ptr = asm.load(Opnd::const_ptr(entered_ptr as *const u8));
+        asm.store(Opnd::mem(32, entered_ptr, 0), Opnd::UImm(1));
+    }
+
     // Publish a valid entry JITFrame before setting cfp->jit_return. The entry point is
     // always the top-level frame (depth 0). Inlined frames get their own deeper
     // slots in gen_push_inline_frame().
@@ -3971,6 +4006,8 @@ c_callable! {
             // TODO: Alan thinks the payload status part of this check can happen without the VM lock, since the whole
             // code path can be made read-only. But you still need the check as is while holding the VM lock in any case.
             let cb = ZJITState::get_code_block();
+            // Free cold code first, so that running out of memory below can be recovered from.
+            crate::code_gc::collect(cb, false);
             let native_stack_full = unsafe { rb_ec_stack_check(ec as _) } != 0;
             let payload = get_or_create_iseq_payload(iseq);
             // cfp is the callee's (this ISEQ's) frame here, so its method entry gives
@@ -3981,7 +4018,7 @@ c_callable! {
             let last_status = payload.versions.last().map(|version| &unsafe { version.as_ref() }.status);
             let compile_error = match last_status {
                 Some(IseqStatus::CantCompile(err)) => Some(err),
-                _ if cb.has_dropped_bytes() => Some(&CompileError::OutOfMemory),
+                _ if cb.out_of_memory() => Some(&CompileError::OutOfMemory),
                 _ if native_stack_full => {
                     incr_counter!(skipped_native_stack_full);
                     Some(&CompileError::NativeStackTooLarge)
@@ -4007,8 +4044,8 @@ c_callable! {
             // Otherwise, attempt to compile the ISEQ. We have to mark_all_executable() beyond this point.
             let code_ptr = with_time_stat(compile_time_ns, || function_stub_hit_body(cb, &iseq_call));
             if code_ptr.is_ok() {
-                if let Some(version) = payload.versions.last_mut() {
-                    unsafe { version.as_mut() }.incoming.push(iseq_call);
+                if let Some(&version) = payload.versions.last() {
+                    iseq_call.register_incoming(version);
                 }
             }
             let code_ptr = code_ptr.unwrap_or_else(|compile_error| {
@@ -4477,6 +4514,10 @@ pub struct IseqCall {
     /// Address of the function stub generated for this call, if already compiled.
     // TODO(alan): Remove with removal of without_locals(), as this caching means `IseqCall` is never freed.
     stub_addr: Cell<Option<CodePtr>>,
+
+    /// Callee versions whose `incoming` list holds this call. Lets code GC unregister a
+    /// freed caller's calls without dereferencing the (possibly dead) callee ISEQ.
+    incoming_in: RefCell<Vec<IseqVersionRef>>,
 }
 
 pub type IseqCallRef = Rc<IseqCall>;
@@ -4489,10 +4530,31 @@ impl IseqCall {
             start_addr: Cell::new(None),
             end_addr: Cell::new(None),
             stub_addr: Cell::new(None),
+            incoming_in: RefCell::new(vec![]),
             jit_entry_idx,
             argc,
         };
         Rc::new(iseq_call)
+    }
+
+    /// Register this call as an incoming call of a callee version
+    fn register_incoming(self: &Rc<Self>, mut callee_version: IseqVersionRef) {
+        unsafe { callee_version.as_mut() }.incoming.push(self.clone());
+        self.incoming_in.borrow_mut().push(callee_version);
+    }
+
+    /// Forget that a callee version's `incoming` list holds this call. The caller is
+    /// removing it from that list.
+    pub fn forget_incoming_in(&self, callee_version: IseqVersionRef) {
+        self.incoming_in.borrow_mut().retain(|&version| version != callee_version);
+    }
+
+    /// Remove this call from the `incoming` lists of all callee versions (code GC is
+    /// freeing the caller).
+    pub fn unregister_from_callees(self: &Rc<Self>) {
+        for mut callee_version in self.incoming_in.take() {
+            unsafe { callee_version.as_mut() }.incoming.retain(|call| !Rc::ptr_eq(call, self));
+        }
     }
 
     /// Regenerate a IseqCall with a given callback
