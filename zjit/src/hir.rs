@@ -777,6 +777,16 @@ pub enum ReceiverTypeResolution {
     StaticallyKnown { class: VALUE },
 }
 
+/// The method a Send calls for one receiver class.
+#[derive(Debug, Clone, Copy)]
+struct ResolvedMethod {
+    /// The entry found by lookup, before following aliases. Patch points watch this one.
+    lookup_cme: *const rb_callable_method_entry_t,
+    /// The entry that gets called, after following aliases.
+    cme: *const rb_callable_method_entry_t,
+    def_type: rb_method_type_t,
+}
+
 /// A Send being specialized for one receiver class, along with the method that class resolves to.
 struct SendSpecialization {
     /// The original Send instruction.
@@ -794,6 +804,9 @@ struct SendSpecialization {
     klass: VALUE,
     /// The profiled receiver type to guard on, or None if `klass` is known statically.
     profiled_type: Option<ProfiledType>,
+    /// Whether enclosing dispatch branches already established `profiled_type`'s class and
+    /// shape, so specialization doesn't need to guard them.
+    shape_established: bool,
     /// The entry found by lookup, before following aliases. Patch points watch this one.
     lookup_cme: *const rb_callable_method_entry_t,
     /// The entry that gets called, after following aliases.
@@ -4473,6 +4486,153 @@ impl Function {
         splat_length_summary.buckets().iter().flatten().copied().collect()
     }
 
+    /// The receiver classes to split a send on, each with the profiled types seen for that class.
+    fn receiver_dispatch_arms(&self, profiles: &ProfileOracle, recv: InsnId, state: InsnId) -> Option<Vec<(Type, Vec<ProfiledType>)>> {
+        self.polymorphic_summary(profiles, recv, state).map(|summary| polymorphic_arms(&summary))
+    }
+
+    /// The distinct shapes among `profiled_types` to branch on before calling `method`, an
+    /// `attr_reader` or `attr_writer` that type_specialize can turn into a field access once the
+    /// shape is known. Empty if type_specialize wouldn't specialize the call anyway.
+    fn dispatch_shapes(method: ResolvedMethod, profiled_types: &[ProfiledType], send_block: Option<BlockHandler>, argc: usize, flags: u32) -> Vec<ProfiledType> {
+        let accessor = match method.def_type {
+            VM_METHOD_TYPE_IVAR => argc == 0,
+            VM_METHOD_TYPE_ATTRSET => argc == 1 && flags & VM_CALL_KWARG == 0,
+            _ => false,
+        };
+        if !accessor || send_block.is_some() || unspecializable_call_type(flags) {
+            return vec![];
+        }
+        let mut shapes: Vec<ProfiledType> = vec![];
+        for &profiled_type in profiled_types {
+            // Immediates have no shape, and complex shapes can't use index access.
+            if profiled_type.flags().is_immediate() || profiled_type.shape().is_complex() {
+                continue;
+            }
+            if !shapes.iter().any(|seen| seen.shape() == profiled_type.shape()) {
+                shapes.push(profiled_type);
+            }
+        }
+        shapes
+    }
+
+    /// Make a fresh Snapshot of `state` for one receiver dispatch arm. It keeps the profile
+    /// entries of the other operands so the arm's send can still see argument profiles (e.g.
+    /// Array#[] needs a Fixnum-profiled index to be inlined), but not the receiver's polymorphic
+    /// entry, which would lead type_specialize to the wrong class. If `recv_profile` is given, it
+    /// becomes the receiver's monomorphic entry. If `shape_established` is set, the arm's
+    /// branches have already checked the receiver's class and shape against it.
+    fn push_dispatch_arm_snapshot(&mut self, profiles: &mut ProfileOracle, block: BlockId, state: InsnId, recv: InsnId, recv_profile: Option<ProfiledType>, shape_established: bool) -> InsnId {
+        let snapshot = self.push_insn(block, Insn::Snapshot { state: Box::new(self.frame_state(state)) });
+        profiles.copy_entries_except(state, snapshot, recv, self);
+        match recv_profile {
+            Some(profiled_type) if shape_established => profiles.add_established_entry(snapshot, recv, profiled_type),
+            Some(profiled_type) => profiles.add_entry(snapshot, recv, TypeDistributionSummary::monomorphic(profiled_type)),
+            None => {}
+        }
+        snapshot
+    }
+
+    /// Split the Send `send` on its receiver's class: one arm per entry of `arms`, and a shared
+    /// fallback for receivers that match none of them. Each arm sends to the receiver refined to
+    /// the arm's class, under a fresh Snapshot whose receiver profile matches the arm, so
+    /// type_specialize can specialize each arm as a monomorphic send. An `attr_reader` or
+    /// `attr_writer` arm further branches on the receiver's profiled shapes. With
+    /// `split_lengths`, an ISEQ arm also branches on the profiled caller-splat lengths.
+    ///
+    /// `send`'s Snapshot becomes the fallback's state. Return the join block and its parameter,
+    /// which holds the send's result, or None if no class is worth an arm.
+    fn build_receiver_dispatch(&mut self, profiles: &mut ProfileOracle, mut block: BlockId, send: Insn, arms: Vec<(Type, Vec<ProfiledType>)>, split_lengths: bool) -> Option<(BlockId, InsnId)> {
+        let Insn::Send { recv, cd, block: send_block, args, caller_splat_length, state, reason } = send else {
+            panic!("Expected Send instruction, got {send:?}");
+        };
+        let ci = unsafe { (*cd).ci };
+        let flags = unsafe { rb_vm_ci_flag(ci) };
+        // An ISEQ method can't take a caller splat without a profiled length to expand it to, and
+        // the final version doesn't dispatch on lengths. See caller_splat_lengths.
+        let unexpandable_splat = flags & VM_CALL_ARGS_SPLAT != 0 && caller_splat_length.is_none()
+            && (!split_lengths || self.policy.no_side_exits);
+        // Leave classes that type_specialize can't specialize the call for to the fallback. Their
+        // arm would only hold another dynamic send.
+        let arms: Vec<_> = arms.into_iter()
+            .filter_map(|(expected, profiled_types)| {
+                let method = Self::resolve_method(profiled_types[0].class(), ci).ok()?;
+                if unexpandable_splat && method.def_type == VM_METHOD_TYPE_ISEQ {
+                    return None;
+                }
+                Some((expected, profiled_types, method))
+            })
+            .collect();
+        if arms.is_empty() {
+            return None;
+        }
+        let insn_idx = self.frame_state_ref(state).insn_idx() as u32;
+        let join_block = self.new_block(insn_idx);
+        let join_param = self.push_insn(join_block, Insn::Param);
+        let fallback_block = self.new_block(insn_idx);
+        let num_arms = arms.len();
+        for (index, (expected, profiled_types, method)) in arms.into_iter().enumerate() {
+            let class_block = self.new_block(insn_idx);
+            // The final receiver miss joins length misses at the shared fallback.
+            let next_block = if index + 1 == num_arms { fallback_block } else { self.new_block(insn_idx) };
+            self.push_insn(block, Insn::CondBranchHasType(Box::new(CondBranchHasTypeData {
+                val: recv,
+                expected,
+                if_true: BranchEdge { target: class_block, args: vec![] },
+                if_false: BranchEdge { target: next_block, args: vec![] }
+            })));
+            block = next_block;
+            let shapes = Self::dispatch_shapes(method, &profiled_types, send_block, args.len(), flags);
+            if shapes.is_empty() {
+                // A single profiled type for this class stands in for a monomorphic profile.
+                let recv_profile = if let [profiled_type] = profiled_types[..] { Some(profiled_type) } else { None };
+                let snapshot = self.push_dispatch_arm_snapshot(profiles, class_block, state, recv, recv_profile, false);
+                let refined_recv = self.push_insn(class_block, Insn::RefineType { val: recv, new_type: expected });
+                // Set the refined type now; otherwise length selection sees Any and cannot
+                // identify the ISEQ callee needed for polymorphic splat dispatch.
+                self.insn_types[refined_recv] = expected;
+                let lengths = if split_lengths { self.caller_splat_lengths(ci, refined_recv, snapshot, profiles) } else { vec![] };
+                let arm_send = Insn::Send { recv: refined_recv, cd, block: send_block, args: args.clone(), caller_splat_length, state: snapshot, reason };
+                if lengths.len() > 1 {
+                    // Receiver and length misses share the original, unexpanded Send.
+                    self.dispatch_caller_splat(class_block, arm_send, &lengths, fallback_block, join_block);
+                } else {
+                    let result = self.push_insn(class_block, arm_send);
+                    self.push_insn(class_block, Insn::Jump(BranchEdge { target: join_block, args: vec![result] }));
+                }
+                continue;
+            }
+            let refined_recv = self.push_insn(class_block, Insn::RefineType { val: recv, new_type: expected });
+            self.insn_types[refined_recv] = expected;
+            let shape = self.load_shape(class_block, refined_recv);
+            let mut shape_block = class_block;
+            for profiled_type in shapes {
+                let expected_shape = self.push_insn(shape_block, Insn::Const { val: Const::CShape(profiled_type.shape()) });
+                let has_shape = self.push_insn(shape_block, Insn::IsBitEqual { left: shape, right: expected_shape });
+                let arm_block = self.new_block(insn_idx);
+                let next_shape_block = self.new_block(insn_idx);
+                self.push_insn(shape_block, Insn::CondBranch {
+                    val: has_shape,
+                    if_true: BranchEdge { target: arm_block, args: vec![] },
+                    if_false: BranchEdge { target: next_shape_block, args: vec![] },
+                });
+                shape_block = next_shape_block;
+                let snapshot = self.push_dispatch_arm_snapshot(profiles, arm_block, state, recv, Some(profiled_type), true);
+                let result = self.push_insn(arm_block, Insn::Send { recv: refined_recv, cd, block: send_block, args: args.clone(), caller_splat_length, state: snapshot, reason });
+                self.push_insn(arm_block, Insn::Jump(BranchEdge { target: join_block, args: vec![result] }));
+            }
+            // The class matched but no profiled shape did. The method is still known, so the
+            // arm can still skip method lookup.
+            let snapshot = self.push_dispatch_arm_snapshot(profiles, shape_block, state, recv, None, false);
+            let result = self.push_insn(shape_block, Insn::Send { recv: refined_recv, cd, block: send_block, args: args.clone(), caller_splat_length, state: snapshot, reason });
+            self.push_insn(shape_block, Insn::Jump(BranchEdge { target: join_block, args: vec![result] }));
+        }
+        // In the fallthrough case, do a generic interpreter send and then join.
+        let fallback = self.push_insn(fallback_block, Insn::Send { recv, cd, block: send_block, args, caller_splat_length, state, reason: SendPolymorphicFallback });
+        self.push_insn(fallback_block, Insn::Jump(BranchEdge { target: join_block, args: vec![fallback] }));
+        Some((join_block, join_param))
+    }
+
     /// Split one ISEQ receiver arm by length. Misses retain the original splat
     /// operand in the shared fallback; only matched arms may expand its elements.
     fn dispatch_caller_splat(&mut self, mut block: BlockId, send: Insn, lengths: &[SplatLength], fallback_block: BlockId, join_block: BlockId) {
@@ -4793,6 +4953,13 @@ impl Function {
             }
         }
         TypeDistributionSummary::empty()
+    }
+
+    /// Whether receiver dispatch branches already established the class and shape that `recv` is
+    /// profiled with at `state`. See [`ProfileOracle::add_established_entry`].
+    fn receiver_shape_established(&self, recv: InsnId, state: InsnId) -> bool {
+        let Some(profiles) = self.profiles.as_ref() else { return false };
+        profiles.shape_established.get(&state).is_some_and(|&insn| self.chase_insn(insn) == self.chase_insn(recv))
     }
 
     fn polymorphic_summary(&self, profiles: &ProfileOracle, recv: InsnId, state: InsnId) -> Option<TypeDistributionSummary> {
@@ -5199,29 +5366,11 @@ impl Function {
         }
     }
 
-    /// Guard the receiver's profiled type, if the specialization relies on one.
-    fn guard_send_receiver(&mut self, block: BlockId, send: &SendSpecialization) -> InsnId {
-        match send.profiled_type {
-            Some(profiled_type) => self.guard_type_recompile(block, send.recv, Type::from_profiled_type(profiled_type), send.state, Recompile),
-            None => send.recv,
-        }
-    }
-
-    /// Try to specialize the Send `insn_id` for receivers of class `klass`. `profiled_type` is the
-    /// profiled receiver type to guard on, or None if `klass` is known statically. Return the
-    /// instruction that replaces the Send, or why the Send has to stay dynamic.
-    fn type_specialize_send(&mut self, block: BlockId, insn_id: InsnId, klass: VALUE, profiled_type: Option<ProfiledType>) -> Result<InsnId, SendFallbackReason> {
-        let (recv, cd, state, send_block, caller_splat_length, args) = match self.resolve(insn_id).insn(self) {
-            &Insn::Send { recv, cd, state, block, caller_splat_length, ref args, .. } => (recv, cd, state, block, caller_splat_length, args.to_vec()),
-            insn => panic!("Expected Send instruction, got {insn:?}"),
-        };
-        let ci = unsafe { (*cd).ci }; // info about the call site
-
+    /// Look up the method that `ci` calls on instances of `klass`, and check that the call site
+    /// may call it.
+    fn resolve_method(klass: VALUE, ci: *const rb_callinfo) -> Result<ResolvedMethod, SendFallbackReason> {
         let flags = unsafe { rb_vm_ci_flag(ci) };
-
-        let mid = unsafe { vm_ci_mid(ci) };
-        // Do method lookup
-        let mut cme = unsafe { rb_callable_method_entry(klass, mid) };
+        let mut cme = unsafe { rb_callable_method_entry(klass, vm_ci_mid(ci)) };
         if cme.is_null() {
             return Err(SendNotOptimizedMethodType(MethodType::Null));
         }
@@ -5242,6 +5391,32 @@ impl Function {
             cme = unsafe { rb_aliased_callable_method_entry(cme) };
             def_type = unsafe { get_cme_def_type(cme) };
         }
+        Ok(ResolvedMethod { lookup_cme, cme, def_type })
+    }
+
+    /// Guard the receiver's profiled type, if the specialization relies on one.
+    fn guard_send_receiver(&mut self, block: BlockId, send: &SendSpecialization) -> InsnId {
+        match send.profiled_type {
+            Some(_) if send.shape_established => send.recv,
+            Some(profiled_type) => self.guard_type_recompile(block, send.recv, Type::from_profiled_type(profiled_type), send.state, Recompile),
+            None => send.recv,
+        }
+    }
+
+    /// Try to specialize the Send `insn_id` for receivers of class `klass`. `profiled_type` is the
+    /// profiled receiver type to guard on, or None if `klass` is known statically. Return the
+    /// instruction that replaces the Send, or why the Send has to stay dynamic.
+    fn type_specialize_send(&mut self, block: BlockId, insn_id: InsnId, klass: VALUE, profiled_type: Option<ProfiledType>, shape_established: bool) -> Result<InsnId, SendFallbackReason> {
+        let (recv, cd, state, send_block, caller_splat_length, args) = match self.resolve(insn_id).insn(self) {
+            &Insn::Send { recv, cd, state, block, caller_splat_length, ref args, .. } => (recv, cd, state, block, caller_splat_length, args.to_vec()),
+            insn => panic!("Expected Send instruction, got {insn:?}"),
+        };
+        let ci = unsafe { (*cd).ci }; // info about the call site
+
+        let flags = unsafe { rb_vm_ci_flag(ci) };
+
+        let mid = unsafe { vm_ci_mid(ci) };
+        let ResolvedMethod { lookup_cme, cme, def_type } = Self::resolve_method(klass, ci)?;
 
         // If the call site info indicates that the `Function` has overly complex arguments, then do not optimize into a `SendDirect`.
         // Optimized methods(`VM_METHOD_TYPE_OPTIMIZED`) and C methods handle their own argument constraints (e.g., kw_splat for Proc call).
@@ -5252,7 +5427,7 @@ impl Function {
         }
 
         let has_block = send_block.is_some();
-        let send = SendSpecialization { insn_id, recv, cd, ci, flags, mid, args, send_block, caller_splat_length, state, klass, profiled_type, lookup_cme, cme };
+        let send = SendSpecialization { insn_id, recv, cd, ci, flags, mid, args, send_block, caller_splat_length, state, klass, profiled_type, shape_established, lookup_cme, cme };
         match def_type {
             VM_METHOD_TYPE_ISEQ => self.type_specialize_iseq(block, send),
             VM_METHOD_TYPE_BMETHOD if !has_block => self.type_specialize_bmethod(block, send),
@@ -5456,7 +5631,7 @@ impl Function {
         let id = unsafe { get_cme_def_body_attr_id(cme) };
         let recv = self.guard_send_receiver(block, &send);
         if let Some(profiled_type) = send.profiled_type {
-            Ok(self.try_emit_optimized_getivar(block, recv, id, profiled_type, state).unwrap_or_else(|counter| {
+            Ok(self.try_emit_optimized_getivar(block, recv, id, profiled_type, state, send.shape_established).unwrap_or_else(|counter| {
                 self.count(block, counter);
                 self.push_insn(block, Insn::GetIvar { self_val: recv, id, ic: std::ptr::null(), state })
             }))
@@ -5487,7 +5662,7 @@ impl Function {
             // profiles the receiver operand even after the send insn has finished profiling.
             let recv = self.guard_send_receiver(block, &send);
             let recompile = None;
-            self.try_emit_optimized_setivar(block, recv, id, val, profiled_type, state, recompile).unwrap_or_else(|counter| {
+            self.try_emit_optimized_setivar(block, recv, id, val, profiled_type, state, recompile, send.shape_established).unwrap_or_else(|counter| {
                 self.count(block, counter);
                 self.push_insn(block, Insn::SetIvar { self_val: recv, id, ic: std::ptr::null(), val, state });
             });
@@ -5810,7 +5985,8 @@ impl Function {
                                 continue;
                             }
                         };
-                        match self.type_specialize_send(block, insn_id, klass, profiled_type) {
+                        let shape_established = profiled_type.is_some() && self.receiver_shape_established(recv, state);
+                        match self.type_specialize_send(block, insn_id, klass, profiled_type, shape_established) {
                             Ok(replacement) => self.make_equal_to(insn_id, replacement),
                             Err(reason) => {
                                 self.set_dynamic_send_reason(insn_id, reason);
@@ -6745,7 +6921,9 @@ impl Function {
         shape.layout() != ShapeLayout::RClass || self.assume_single_ractor_mode(block, state)
     }
 
-    fn try_emit_optimized_getivar(&mut self, block: BlockId, self_val: InsnId, id: ID, profiled_type: ProfiledType, state: InsnId) -> Result<InsnId, Counter> {
+    /// Read the ivar `id` from `self_val`, which has `profiled_type`. Unless `shape_established`
+    /// says that enclosing branches already checked it, guard the shape.
+    fn try_emit_optimized_getivar(&mut self, block: BlockId, self_val: InsnId, id: ID, profiled_type: ProfiledType, state: InsnId, shape_established: bool) -> Result<InsnId, Counter> {
         if profiled_type.flags().is_immediate() {
             // Instance variable lookups on immediate values are always nil
             return Err(Counter::getivar_fallback_immediate);
@@ -6755,7 +6933,7 @@ impl Function {
             // too-complex shapes can't use index access
             return Err(Counter::getivar_fallback_complex);
         }
-        if self.policy.no_side_exits {
+        if self.policy.no_side_exits && !shape_established {
             // On the final version, skip GetIvar shape specialization.
             // iseq_to_hir already generates polymorphic branches with a
             // GetIvar C call fallback for getinstancevariable, so we don't
@@ -6764,6 +6942,9 @@ impl Function {
         }
         if !self.assume_ivar_read_ractor_independent(block, profiled_type.shape(), state) {
             return Err(Counter::getivar_fallback_multi_ractor);
+        }
+        if shape_established {
+            return Ok(self.load_ivar(block, self_val, profiled_type, id));
         }
         let self_val = self.guard_heap(block, self_val, state);
         let shape = self.load_shape(block, self_val);
@@ -6865,7 +7046,14 @@ impl Function {
         }
     }
 
-    fn try_emit_optimized_setivar(&mut self, block: BlockId, self_val: InsnId, id: ID, val: InsnId, profiled_type: ProfiledType, state: InsnId, recompile: Option<Recompile>) -> Result<(), Counter> {
+    /// Write `val` to the ivar `id` of `self_val`, which has `profiled_type`. Unless
+    /// `shape_established` says that enclosing branches already checked it, guard the shape.
+    fn try_emit_optimized_setivar(&mut self, block: BlockId, self_val: InsnId, id: ID, val: InsnId, profiled_type: ProfiledType, state: InsnId, recompile: Option<Recompile>, shape_established: bool) -> Result<(), Counter> {
+        if shape_established {
+            let spec = self.prepare_optimized_setivar(id, profiled_type)?;
+            self.emit_optimized_setivar(block, self_val, id, val, spec);
+            return Ok(());
+        }
         if self.policy.no_side_exits {
             // On the final version, don't add a shape guard without a fallback.
             return Err(Counter::setivar_fallback_no_side_exits);
@@ -9667,11 +9855,15 @@ struct ProfileOracle {
     /// that Snapshot. Inlined callees are translated directly into the caller, so their profile
     /// entries are already in caller InsnId space and can be appended without remapping.
     types: HashMap<InsnId, Vec<(InsnId, TypeDistributionSummary)>>,
+    /// Maps a Snapshot to the operand whose monomorphic profile entry at that Snapshot receiver
+    /// dispatch synthesized after branching on the operand's class and shape. The profiled class
+    /// and shape of that operand are facts rather than speculation.
+    shape_established: HashMap<InsnId, InsnId>,
 }
 
 impl ProfileOracle {
     fn new() -> Self {
-        Self { types: Default::default() }
+        Self { types: Default::default(), shape_established: Default::default() }
     }
 
     /// Look up profile entries for a Snapshot. Returns None when no profile data was recorded for
@@ -9714,6 +9906,7 @@ impl ProfileOracle {
         for (snapshot, entries) in &callee.types {
             self.types.entry(*snapshot).or_default().extend(entries.iter().cloned());
         }
+        self.shape_established.extend(callee.shape_established.iter().map(|(&snapshot, &insn)| (snapshot, insn)));
     }
 
     /// Copy every profile entry recorded for the `src` Snapshot to the `dst` Snapshot. Used when
@@ -9744,6 +9937,13 @@ impl ProfileOracle {
     /// Record `summary` as the profile of `insn` at the `snapshot` Snapshot.
     fn add_entry(&mut self, snapshot: InsnId, insn: InsnId, summary: TypeDistributionSummary) {
         self.types.entry(snapshot).or_default().push((insn, summary));
+    }
+
+    /// Record `profiled_type` as the profile of `insn` at the `snapshot` Snapshot, where enclosing
+    /// branches have already checked `insn`'s class and shape against it.
+    fn add_established_entry(&mut self, snapshot: InsnId, insn: InsnId, profiled_type: ProfiledType) {
+        self.add_entry(snapshot, insn, TypeDistributionSummary::monomorphic(profiled_type));
+        self.shape_established.insert(snapshot, insn);
     }
 }
 
@@ -11032,57 +11232,10 @@ fn add_iseq_to_hir(
                     let lengths = fun.caller_splat_lengths(call_info, recv, exit_id, &profiles);
                     let caller_splat_length = if lengths.len() == 1 { Some(lengths[0]) } else { None };
 
-                    if let Some(summary) = fun.polymorphic_summary(&profiles, recv, exit_id) {
-                        let join_block = fun.new_block(insn_idx);
-                        let join_param = fun.push_insn(join_block, Insn::Param);
-                        let fallback_block = fun.new_block(insn_idx);
-                        let arms = polymorphic_arms(&summary);
-                        for (index, (expected, buckets)) in arms.iter().enumerate() {
-                            let expected = *expected;
-                            let iftrue_block = fun.new_block(insn_idx);
-                            // The final receiver miss joins length misses at the shared fallback.
-                            let fall_through = if index + 1 == arms.len() { fallback_block } else { fun.new_block(insn_idx) };
-                            fun.push_insn(block, Insn::CondBranchHasType(Box::new(CondBranchHasTypeData {
-                                val: recv,
-                                expected,
-                                if_true: BranchEdge { target: iftrue_block, args: vec![] },
-                                if_false: BranchEdge { target: fall_through, args: vec![] }
-                            })));
-                            block = fall_through;
-                            // Take a fresh Snapshot rather than
-                            // reusing exit_id so type specialization resolves the receiver from
-                            // its refined, exact type instead of the polymorphic profile that is
-                            // keyed at exit_id.
-                            let snapshot = fun.push_insn(iftrue_block, Insn::Snapshot { state: Box::new(exit_state.clone()) });
-                            // Keep the other operands' profile entries visible at the fresh
-                            // Snapshot so the specialized send can still see argument profiles
-                            // (e.g. Array#[] needs a Fixnum-profiled index to be inlined). The
-                            // receiver's polymorphic entry is dropped and, when this arm stands
-                            // for exactly one profiled type, replaced by a monomorphic entry for
-                            // it, so type_specialize sees the shape (e.g. for attr_reader).
-                            // TODO(max): Specialize for polymorphic shape within a type
-                            profiles.copy_entries_except(exit_id, snapshot, recv, fun);
-                            if let [profiled_type] = buckets[..] {
-                                profiles.add_entry(snapshot, recv, TypeDistributionSummary::monomorphic(profiled_type));
-                            }
-                            let refined_recv = fun.push_insn(iftrue_block, Insn::RefineType { val: recv, new_type: expected });
-                            // Set the refined type now; otherwise length selection sees Any and cannot
-                            // identify the ISEQ callee needed for polymorphic splat dispatch.
-                            fun.insn_types[refined_recv] = expected;
-                            let lengths = fun.caller_splat_lengths(call_info, refined_recv, snapshot, &profiles);
-                            let send = Insn::Send { recv: refined_recv, cd, block: None, args: args.clone(), caller_splat_length, state: snapshot, reason: Uncategorized(opcode.into()) };
-                            if lengths.len() > 1 {
-                                // Receiver and length misses share the original, unexpanded Send.
-                                fun.dispatch_caller_splat(iftrue_block, send, &lengths, fallback_block, join_block);
-                            } else {
-                                let send = fun.push_insn(iftrue_block, send);
-                                fun.push_insn(iftrue_block, Insn::Jump(BranchEdge { target: join_block, args: vec![send] }));
-                            }
-                        }
-                        // In the fallthrough case, do a generic interpreter send and then join.
-                        let reason = SendPolymorphicFallback;
-                        let send = fun.push_insn(block, Insn::Send { recv, cd, block: None, args, caller_splat_length, state: exit_id, reason });
-                        fun.push_insn(block, Insn::Jump(BranchEdge { target: join_block, args: vec![send] }));
+                    let send = Insn::Send { recv, cd, block: None, args, caller_splat_length, state: exit_id, reason: Uncategorized(opcode.into()) };
+                    let dispatch = fun.receiver_dispatch_arms(&profiles, recv, exit_id)
+                        .and_then(|arms| fun.build_receiver_dispatch(&mut profiles, block, send.clone(), arms, true));
+                    if let Some((join_block, join_param)) = dispatch {
                         state.stack_push(join_param);
                         // Continue compilation from the join block at the next instruction.
                         block = join_block;
@@ -11091,7 +11244,6 @@ fn add_iseq_to_hir(
                         let join_block = fun.new_block(insn_idx);
                         let join_param = fun.push_insn(join_block, Insn::Param);
                         let fallback_block = fun.new_block(insn_idx);
-                        let send = Insn::Send { recv, cd, block: None, args, caller_splat_length: None, state: exit_id, reason: Uncategorized(opcode.into()) };
                         fun.dispatch_caller_splat(block, send.clone(), &lengths, fallback_block, join_block);
                         let send = fun.push_insn(fallback_block, send);
                         fun.push_insn(fallback_block, Insn::Jump(BranchEdge { target: join_block, args: vec![send] }));
@@ -11099,7 +11251,7 @@ fn add_iseq_to_hir(
                         block = join_block;
                     } else {
                         // Maybe monomorphic; handled in type_specialize
-                        let send = fun.push_insn(block, Insn::Send { recv, cd, block: None, args, caller_splat_length, state: exit_id, reason: Uncategorized(opcode.into()) });
+                        let send = fun.push_insn(block, send);
                         state.stack_push(send);
                     }
                 }
@@ -11133,49 +11285,16 @@ fn add_iseq_to_hir(
                     let caller_splat_length = if lengths.len() == 1 { Some(lengths[0]) } else { None };
                     // Spill once for all arms in the polymorphic dispatch tree
                     let send_state = spill_locals_for_block(fun, &mut profiles, block, blockiseq, &exit_state, exit_id, ep_escaped);
-                    if let Some(summary) = fun.polymorphic_summary(&profiles, recv, exit_id) {
-                        let join_block = fun.new_block(insn_idx);
-                        let join_param = fun.push_insn(join_block, Insn::Param);
-                        for (expected, buckets) in polymorphic_arms(&summary) {
-                            let iftrue_block = fun.new_block(insn_idx);
-                            let fall_through = fun.new_block(insn_idx);
-                            fun.push_insn(block, Insn::CondBranchHasType(Box::new(CondBranchHasTypeData {
-                                val: recv,
-                                expected,
-                                if_true: BranchEdge { target: iftrue_block, args: vec![] },
-                                if_false: BranchEdge { target: fall_through, args: vec![] }
-                            })));
-                            block = fall_through;
-                            // Take a fresh Snapshot rather than
-                            // reusing exit_id so type specialization resolves the receiver from
-                            // its refined, exact type instead of the polymorphic profile that is
-                            // keyed at exit_id.
-                            let snapshot = fun.push_insn(iftrue_block, Insn::Snapshot { state: Box::new(fun.frame_state(send_state)) });
-                            // Keep the other operands' profile entries visible at the fresh
-                            // Snapshot so the specialized send can still see argument profiles
-                            // (e.g. Array#[] needs a Fixnum-profiled index to be inlined). The
-                            // receiver's polymorphic entry is dropped and, when this arm stands
-                            // for exactly one profiled type, replaced by a monomorphic entry for
-                            // it, so type_specialize sees the shape (e.g. for attr_reader).
-                            // TODO(max): Specialize for polymorphic shape within a type
-                            profiles.copy_entries_except(exit_id, snapshot, recv, fun);
-                            if let [profiled_type] = buckets[..] {
-                                profiles.add_entry(snapshot, recv, TypeDistributionSummary::monomorphic(profiled_type));
-                            }
-                            let refined_recv = fun.push_insn(iftrue_block, Insn::RefineType { val: recv, new_type: expected });
-                            let send = fun.push_insn(iftrue_block, Insn::Send { recv: refined_recv, cd, block: block_handler, args: args.clone(), caller_splat_length, state: snapshot, reason: Uncategorized(opcode.into()) });
-                            fun.push_insn(iftrue_block, Insn::Jump(BranchEdge { target: join_block, args: vec![send] }));
-                        }
-                        // In the fallthrough case, do a generic interpreter send and then join.
-                        let reason = SendPolymorphicFallback;
-                        let send = fun.push_insn(block, Insn::Send { recv, cd, block: block_handler, args, caller_splat_length, state: send_state, reason });
-                        fun.push_insn(block, Insn::Jump(BranchEdge { target: join_block, args: vec![send] }));
+                    let send = Insn::Send { recv, cd, block: block_handler, args, caller_splat_length, state: send_state, reason: Uncategorized(opcode.into()) };
+                    let dispatch = fun.receiver_dispatch_arms(&profiles, recv, send_state)
+                        .and_then(|arms| fun.build_receiver_dispatch(&mut profiles, block, send.clone(), arms, false));
+                    if let Some((join_block, join_param)) = dispatch {
                         state.stack_push(join_param);
                         // Continue compilation from the join block at the next instruction.
                         block = join_block;
                     } else {
                         // Maybe monomorphic; handled in type_specialize
-                        let send = fun.push_insn(block, Insn::Send { recv, cd, block: block_handler, args, caller_splat_length, state: send_state, reason: Uncategorized(opcode.into()) });
+                        let send = fun.push_insn(block, send);
                         state.stack_push(send);
                     }
 

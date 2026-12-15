@@ -12584,13 +12584,30 @@ mod hir_opt_tests {
           v17:Fixnum[5] = Const Value(5)
           CondBranchHasType v10, ObjectSubclass[class_exact:C], bb6(), bb5()
         bb6():
-          v23:ObjectSubclass[class_exact:C] = RefineType v10, ObjectSubclass[class_exact:C]
+          v22:ObjectSubclass[class_exact:C] = RefineType v10, ObjectSubclass[class_exact:C]
+          v23:CShape = LoadField v22, :shape_id@0x1001
+          v24:CShape[0x1002] = Const CShape(0x1002)
+          v25:CBool = IsBitEqual v23, v24
+          CondBranch v25, bb7(), bb8()
+        bb7():
           PatchPoint MethodRedefined(C@0x1008, foo=@0x1010, cme:0x1018)
-          SetIvar v23, :@foo, v17
+          StoreField v22, :@foo@0x1040, v17
+          Jump bb4(v17)
+        bb8():
+          v30:CShape[0x1041] = Const CShape(0x1041)
+          v31:CBool = IsBitEqual v23, v30
+          CondBranch v31, bb9(), bb10()
+        bb9():
+          PatchPoint MethodRedefined(C@0x1008, foo=@0x1010, cme:0x1018)
+          StoreField v22, :@foo@0x1042, v17
+          Jump bb4(v17)
+        bb10():
+          PatchPoint MethodRedefined(C@0x1008, foo=@0x1010, cme:0x1018)
+          SetIvar v22, :@foo, v17
           Jump bb4(v17)
         bb5():
-          v26:BasicObject = Send v10, :foo=, v17 # SendFallbackReason: Send: polymorphic fallback
-          Jump bb4(v26)
+          v39:BasicObject = Send v10, :foo=, v17 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb4(v39)
         bb4(v20:BasicObject):
           PatchPoint NoEPEscape(write)
           CheckInterrupts
@@ -13307,9 +13324,9 @@ mod hir_opt_tests {
 
     #[test]
     fn test_optimize_attr_reader_polymorphic_classes() {
-        // The call site profiles as polymorphic (A;S0, B;S1). Each dispatch arm stands for one
-        // profiled type, so it gets a monomorphic receiver profile and the attr_reader
-        // specializes on that class's shape instead of falling back to GetIvar.
+        // The call site profiles as polymorphic (A;S0, B;S1). Each class's dispatch arm branches
+        // on the shapes profiled for that class, so the attr_reader loads the field directly.
+        // Only a receiver with an unprofiled shape falls back to GetIvar.
         eval("
             class A
               attr_reader :foo
@@ -13339,26 +13356,42 @@ mod hir_opt_tests {
         bb3(v9:BasicObject, v10:BasicObject):
           CondBranchHasType v10, ObjectSubclass[class_exact:B], bb6(), bb7()
         bb6():
-          v18:ObjectSubclass[class_exact:B] = RefineType v10, ObjectSubclass[class_exact:B]
+          v17:ObjectSubclass[class_exact:B] = RefineType v10, ObjectSubclass[class_exact:B]
+          v18:CShape = LoadField v17, :shape_id@0x1001
+          v19:CShape[0x1002] = Const CShape(0x1002)
+          v20:CBool = IsBitEqual v18, v19
+          CondBranch v20, bb8(), bb9()
+        bb8():
           PatchPoint NoSingletonClass(B@0x1008)
           PatchPoint MethodRedefined(B@0x1008, foo@0x1010, cme:0x1018)
-          v39:CShape = LoadField v18, :shape_id@0x1040
-          v40:CShape[0x1041] = GuardBitEquals v39, CShape(0x1041) recompile
-          v41:BasicObject = LoadField v18, :@foo@0x1042
-          Jump bb4(v41)
+          v51:BasicObject = LoadField v17, :@foo@0x1040
+          Jump bb4(v51)
+        bb9():
+          PatchPoint NoSingletonClass(B@0x1008)
+          PatchPoint MethodRedefined(B@0x1008, foo@0x1010, cme:0x1018)
+          v54:BasicObject = GetIvar v17, :@foo
+          Jump bb4(v54)
         bb7():
-          CondBranchHasType v10, ObjectSubclass[class_exact:A], bb8(), bb5()
-        bb8():
-          v23:ObjectSubclass[class_exact:A] = RefineType v10, ObjectSubclass[class_exact:A]
+          CondBranchHasType v10, ObjectSubclass[class_exact:A], bb10(), bb5()
+        bb10():
+          v29:ObjectSubclass[class_exact:A] = RefineType v10, ObjectSubclass[class_exact:A]
+          v30:CShape = LoadField v29, :shape_id@0x1001
+          v31:CShape[0x1002] = Const CShape(0x1002)
+          v32:CBool = IsBitEqual v30, v31
+          CondBranch v32, bb11(), bb12()
+        bb11():
           PatchPoint NoSingletonClass(A@0x1048)
           PatchPoint MethodRedefined(A@0x1048, foo@0x1010, cme:0x1050)
-          v46:CShape = LoadField v23, :shape_id@0x1040
-          v47:CShape[0x1041] = GuardBitEquals v46, CShape(0x1041) recompile
-          v48:BasicObject = LoadField v23, :@foo@0x1042
-          Jump bb4(v48)
+          v57:BasicObject = LoadField v29, :@foo@0x1040
+          Jump bb4(v57)
+        bb12():
+          PatchPoint NoSingletonClass(A@0x1048)
+          PatchPoint MethodRedefined(A@0x1048, foo@0x1010, cme:0x1050)
+          v60:BasicObject = GetIvar v29, :@foo
+          Jump bb4(v60)
         bb5():
-          v26:BasicObject = Send v10, :foo # SendFallbackReason: Send: polymorphic fallback
-          Jump bb4(v26)
+          v40:BasicObject = Send v10, :foo # SendFallbackReason: Send: polymorphic fallback
+          Jump bb4(v40)
         bb4(v15:BasicObject):
           PatchPoint NoEPEscape(test)
           CheckInterrupts
@@ -13422,7 +13455,336 @@ mod hir_opt_tests {
     }
 
     #[test]
-    fn test_dont_optimize_attr_accessor_polymorphic() {
+    fn test_polymorphic_dispatch_leaves_unresolvable_class_to_fallback() {
+        // B has no #m, so its arm would only hold another dynamic send. Leave B to the fallback,
+        // which mustn't speculate that its receiver is the dominant A.
+        set_call_threshold(10);
+        set_num_profiles(10);
+        eval("
+            class A
+              def m
+                x = 1
+                x + 2
+              end
+            end
+            class B
+              def method_missing(name) = 5
+            end
+            def test(o) = o.m
+            objects = [A.new, A.new, A.new, A.new, B.new]
+            9.times { |i| test(objects[i % 5]) }
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:11:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :o@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          CondBranchHasType v10, ObjectSubclass[class_exact:A], bb6(), bb5()
+        bb6():
+          v18:ObjectSubclass[class_exact:A] = RefineType v10, ObjectSubclass[class_exact:A]
+          PatchPoint NoSingletonClass(A@0x1008)
+          PatchPoint MethodRedefined(A@0x1008, m@0x1010, cme:0x1018)
+          v52:NilClass = Const Value(nil)
+          PushInlineFrame :m, v18 (0x1040), num_args=0
+          v40:Fixnum[1] = Const Value(1)
+          v45:Fixnum[2] = Const Value(2)
+          PatchPoint MethodRedefined(Integer@0x1060, +@0x1068, cme:0x1070)
+          v61:Fixnum[3] = Const Value(3)
+          PopInlineFrame
+          Jump bb4(v61)
+        bb5():
+          v21:BasicObject = Send v10, :m # SendFallbackReason: Send: polymorphic fallback
+          Jump bb4(v21)
+        bb4(v15:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v15
+        ");
+    }
+
+    #[test]
+    fn test_polymorphic_shapes_of_static_class_keep_caller_splat_dispatch() {
+        // A's two shapes make the receiver profile polymorphic, though its class is static. The
+        // send should still branch on the profiled splat lengths.
+        set_call_threshold(10);
+        set_num_profiles(10);
+        eval("
+            class A
+              def self.m(x, y = 0) = x + y
+            end
+            def test(args) = A.m(*args)
+            9.times do |i|
+              A.instance_variable_set(:@blah, 1) if i == 4
+              test(i.odd? ? [1] : [1, 2])
+            end
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:5:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :args@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :args@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          PatchPoint StableConstantNames(0x1008, A)
+          v15:ClassSubclass[A@0x1010] = Const Value(VALUE(0x1010))
+          PatchPoint NoEPEscape(test)
+          v20:ArrayExact = ToArray v10
+          PatchPoint NoEPEscape(test)
+          v28:CInt64 = ArrayLength v20
+          v29:CInt64[2] = Const CInt64(2)
+          v30:CBool = IsBitEqual v28, v29
+          CondBranch v30, bb7(), bb8()
+        bb7():
+          v48:CInt64 = ArrayLength v20
+          v49:CInt64[2] = GuardBitEquals v48, CInt64(2) recompile
+          v50:CInt64 = CCall v20, :rb_jit_ruby2_keywords_splat_p@0x1011
+          v51:CInt64[0] = GuardBitEquals v50, CInt64(0)
+          PatchPoint MethodRedefined(#<Class:A>@0x1018, m@0x1020, cme:0x1028)
+          v53:CInt64[0] = Const CInt64(0)
+          v54:BasicObject = ArrayAref v20, v53
+          v55:CInt64[1] = Const CInt64(1)
+          v56:BasicObject = ArrayAref v20, v55
+          PushInlineFrame :m, v15 (0x1050), num_args=2
+          PatchPoint MethodRedefined(Integer@0x1070, +@0x1078, cme:0x1080)
+          v116:Fixnum = GuardType v54, Fixnum recompile
+          v117:Fixnum = GuardType v56, Fixnum recompile
+          v118:Fixnum = FixnumAdd v116, v117
+          PopInlineFrame
+          Jump bb4(v118)
+        bb8():
+          v34:CInt64[1] = Const CInt64(1)
+          v35:CBool = IsBitEqual v28, v34
+          CondBranch v35, bb9(), bb5()
+        bb9():
+          v59:CInt64 = ArrayLength v20
+          v60:CInt64[1] = GuardBitEquals v59, CInt64(1) recompile
+          v61:CInt64 = CCall v20, :rb_jit_ruby2_keywords_splat_p@0x1011
+          v62:CInt64[0] = GuardBitEquals v61, CInt64(0)
+          PatchPoint MethodRedefined(#<Class:A>@0x1018, m@0x1020, cme:0x1028)
+          v64:CInt64[0] = Const CInt64(0)
+          v65:BasicObject = ArrayAref v20, v64
+          PushInlineFrame :m, v15 (0x1050), num_args=1
+          v92:Fixnum[0] = Const Value(0)
+          PatchPoint MethodRedefined(Integer@0x1070, +@0x1078, cme:0x1080)
+          v121:Fixnum = GuardType v65, Fixnum recompile
+          PopInlineFrame
+          Jump bb4(v121)
+        bb5():
+          v39:BasicObject = Send v15, :m, v20 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb4(v39)
+        bb4(v24:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v24
+        ");
+    }
+
+    #[test]
+    fn test_polymorphic_dispatch_splits_caller_splat_by_arm_class() {
+        // The dominant class's #push is a C function, which doesn't take splat lengths. B's arm
+        // should still branch on the lengths for B's ISEQ #push.
+        set_call_threshold(10);
+        set_num_profiles(10);
+        eval("
+            class A < Array
+            end
+            class B
+              def push(x, y = 0) = x + y
+            end
+            def test(o, args) = o.push(*args)
+            objects = [A.new, A.new, A.new, A.new, B.new]
+            9.times { |i| test(objects[i % 5], i.odd? ? [1] : [1, 2]) }
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:7:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          v4:BasicObject = LoadField v2, :args@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :o@1
+          v9:BasicObject = LoadArg :args@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          v19:ArrayExact = ToArray v13
+          PatchPoint NoEPEscape(test)
+          CondBranchHasType v12, ArraySubclass[class_exact:A], bb6(), bb7()
+        bb6():
+          v26:ArraySubclass[class_exact:A] = RefineType v12, ArraySubclass[class_exact:A]
+          v27:BasicObject = Send v26, :push, v19 # SendFallbackReason: Complex argument passing
+          Jump bb4(v27)
+        bb7():
+          CondBranchHasType v12, ObjectSubclass[class_exact:B], bb8(), bb5()
+        bb8():
+          v31:ObjectSubclass[class_exact:B] = RefineType v12, ObjectSubclass[class_exact:B]
+          v32:CInt64 = ArrayLength v19
+          v33:CInt64[2] = Const CInt64(2)
+          v34:CBool = IsBitEqual v32, v33
+          CondBranch v34, bb9(), bb10()
+        bb9():
+          PatchPoint NoSingletonClass(B@0x1008)
+          v53:CInt64 = ArrayLength v19
+          v54:CInt64[2] = GuardBitEquals v53, CInt64(2) recompile
+          v55:CInt64 = CCall v19, :rb_jit_ruby2_keywords_splat_p@0x1010
+          v56:CInt64[0] = GuardBitEquals v55, CInt64(0)
+          PatchPoint MethodRedefined(B@0x1008, push@0x1011, cme:0x1018)
+          v59:CInt64[0] = Const CInt64(0)
+          v60:BasicObject = ArrayAref v19, v59
+          v61:CInt64[1] = Const CInt64(1)
+          v62:BasicObject = ArrayAref v19, v61
+          PushInlineFrame :push, v31 (0x1040), num_args=2
+          PatchPoint MethodRedefined(Integer@0x1060, +@0x1068, cme:0x1070)
+          v123:Fixnum = GuardType v60, Fixnum recompile
+          v124:Fixnum = GuardType v62, Fixnum recompile
+          v125:Fixnum = FixnumAdd v123, v124
+          PopInlineFrame
+          Jump bb4(v125)
+        bb10():
+          v38:CInt64[1] = Const CInt64(1)
+          v39:CBool = IsBitEqual v32, v38
+          CondBranch v39, bb11(), bb5()
+        bb11():
+          PatchPoint NoSingletonClass(B@0x1008)
+          v66:CInt64 = ArrayLength v19
+          v67:CInt64[1] = GuardBitEquals v66, CInt64(1) recompile
+          v68:CInt64 = CCall v19, :rb_jit_ruby2_keywords_splat_p@0x1010
+          v69:CInt64[0] = GuardBitEquals v68, CInt64(0)
+          PatchPoint MethodRedefined(B@0x1008, push@0x1011, cme:0x1018)
+          v72:CInt64[0] = Const CInt64(0)
+          v73:BasicObject = ArrayAref v19, v72
+          PushInlineFrame :push, v31 (0x1040), num_args=1
+          v100:Fixnum[0] = Const Value(0)
+          PatchPoint MethodRedefined(Integer@0x1060, +@0x1068, cme:0x1070)
+          v128:Fixnum = GuardType v73, Fixnum recompile
+          PopInlineFrame
+          Jump bb4(v128)
+        bb5():
+          v43:BasicObject = Send v12, :push, v19 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb4(v43)
+        bb4(v23:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v23
+        ");
+    }
+
+    #[test]
+    fn test_polymorphic_shapes_attr_reader_with_block_arg_dont_split_on_shape() {
+        // type_specialize doesn't turn an attr_reader call with a block into a field load, so
+        // branching on shape would only copy the dynamic send into every shape arm.
+        set_call_threshold(10);
+        set_num_profiles(10);
+        eval("
+            class A
+              attr_reader :v
+              def initialize(n)
+                @v = 1
+                @x = 1 if n >= 1
+                @y = 1 if n >= 2
+              end
+            end
+            def test(o, &block) = o.v(&block)
+            objects = [A.new(0), A.new(1), A.new(2)]
+            block = proc { }
+            9.times { |i| test(objects[i % 3], &block) }
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:10:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          v4:BasicObject = LoadField v2, :block@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :o@1
+          v9:BasicObject = LoadArg :block@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          v20:CPtr = GetEP 0
+          v21:CUInt64 = LoadField v20, :VM_ENV_DATA_INDEX_FLAGS@0x1002
+          v22:CBool = IsBlockParamModified v21
+          CondBranch v22, bb4(), bb5()
+        bb4():
+          v24:BasicObject = LoadField v20, :block@0x1003
+          Jump bb6(v24, v24)
+        bb5():
+          v26:CInt64 = LoadField v20, :VM_ENV_DATA_INDEX_SPECVAL@0x1004
+          v27:CInt64[1] = Const CInt64(1)
+          v28:CInt64 = IntAnd v26, v27
+          v29:CBool = IsBitEqual v28, v27
+          CondBranch v29, bb7(), bb8()
+        bb7():
+          v31:ObjectSubclass[BlockParamProxy] = Const Value(VALUE(0x1008))
+          Jump bb6(v31, v13)
+        bb8():
+          v33:CInt64[0] = Const CInt64(0)
+          v34:CBool = IsBitEqual v26, v33
+          CondBranch v34, bb9(), bb10()
+        bb9():
+          v36:NilClass = Const Value(nil)
+          Jump bb6(v36, v13)
+        bb10():
+          v38:CInt64[255] = Const CInt64(255)
+          v39:CInt64 = IntAnd v26, v38
+          v40:CInt64[12] = Const CInt64(12)
+          v41:CBool = IsBitEqual v39, v40
+          CondBranch v41, bb11(), bb12()
+        bb12():
+          v43:CUInt64 = LoadField v26, :RBASIC_FLAGS@0x1002
+          v44:CUInt64[31] = Const CUInt64(31)
+          v45:CInt64 = IntAnd v43, v44
+          v46:CUInt64[20] = Const CUInt64(20)
+          v47:CBool = IsBitEqual v45, v46
+          CondBranch v47, bb11(), bb13()
+        bb11():
+          v49:BasicObject = SymToProc :block, l0, EP@3
+          Jump bb6(v49, v49)
+        bb13():
+          v51:BasicObject = LoadField v20, :VM_ENV_DATA_INDEX_SPECVAL@0x1004
+          Jump bb6(v51, v13)
+        bb6(v18:BasicObject, v19:BasicObject):
+          CondBranchHasType v12, ObjectSubclass[class_exact:A], bb16(), bb15()
+        bb16():
+          v57:ObjectSubclass[class_exact:A] = RefineType v12, ObjectSubclass[class_exact:A]
+          v58:BasicObject = Send v57, &block, :v, v18 # SendFallbackReason: Complex argument passing
+          Jump bb14(v58)
+        bb15():
+          v60:BasicObject = Send v12, &block, :v, v18 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb14(v60)
+        bb14(v54:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v54
+        ");
+    }
+
+    #[test]
+    fn test_optimize_attr_reader_polymorphic_shapes() {
         set_call_threshold(3);
         eval("
             class C
@@ -13463,14 +13825,33 @@ mod hir_opt_tests {
         bb3(v9:BasicObject, v10:BasicObject):
           CondBranchHasType v10, ObjectSubclass[class_exact:C], bb6(), bb5()
         bb6():
-          v18:ObjectSubclass[class_exact:C] = RefineType v10, ObjectSubclass[class_exact:C]
+          v17:ObjectSubclass[class_exact:C] = RefineType v10, ObjectSubclass[class_exact:C]
+          v18:CShape = LoadField v17, :shape_id@0x1001
+          v19:CShape[0x1002] = Const CShape(0x1002)
+          v20:CBool = IsBitEqual v18, v19
+          CondBranch v20, bb7(), bb8()
+        bb7():
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, foo@0x1010, cme:0x1018)
-          v32:BasicObject = GetIvar v18, :@foo
-          Jump bb4(v32)
+          v45:BasicObject = LoadField v17, :@foo@0x1040
+          Jump bb4(v45)
+        bb8():
+          v25:CShape[0x1041] = Const CShape(0x1041)
+          v26:CBool = IsBitEqual v18, v25
+          CondBranch v26, bb9(), bb10()
+        bb9():
+          PatchPoint NoSingletonClass(C@0x1008)
+          PatchPoint MethodRedefined(C@0x1008, foo@0x1010, cme:0x1018)
+          v48:BasicObject = LoadField v17, :@foo@0x1042
+          Jump bb4(v48)
+        bb10():
+          PatchPoint NoSingletonClass(C@0x1008)
+          PatchPoint MethodRedefined(C@0x1008, foo@0x1010, cme:0x1018)
+          v51:BasicObject = GetIvar v17, :@foo
+          Jump bb4(v51)
         bb5():
-          v21:BasicObject = Send v10, :foo # SendFallbackReason: Send: polymorphic fallback
-          Jump bb4(v21)
+          v34:BasicObject = Send v10, :foo # SendFallbackReason: Send: polymorphic fallback
+          Jump bb4(v34)
         bb4(v15:BasicObject):
           PatchPoint NoEPEscape(test)
           CheckInterrupts
@@ -29630,8 +30011,8 @@ mod hir_opt_tests {
           v7:BasicObject = LoadArg :obj@1
           Jump bb3(v6, v7)
         bb3(v9:BasicObject, v10:BasicObject):
-          CondBranchHasType v10, ObjectSubclass[class_exact:C], bb5(), bb6()
-        bb5():
+          CondBranchHasType v10, ObjectSubclass[class_exact:C], bb6(), bb7()
+        bb6():
           v18:ObjectSubclass[class_exact:C] = RefineType v10, ObjectSubclass[class_exact:C]
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, foo@0x1010, cme:0x1018)
@@ -29639,9 +30020,9 @@ mod hir_opt_tests {
           v108:NilClass = Const Value(nil)
           PopInlineFrame
           Jump bb4(v108)
-        bb6():
-          CondBranchHasType v10, ObjectSubclass[class_exact:A], bb7(), bb8()
         bb7():
+          CondBranchHasType v10, ObjectSubclass[class_exact:A], bb8(), bb9()
+        bb8():
           v23:ObjectSubclass[class_exact:A] = RefineType v10, ObjectSubclass[class_exact:A]
           PatchPoint NoSingletonClass(A@0x1080)
           PatchPoint MethodRedefined(A@0x1080, foo@0x1010, cme:0x1018)
@@ -29649,9 +30030,9 @@ mod hir_opt_tests {
           v122:NilClass = Const Value(nil)
           PopInlineFrame
           Jump bb4(v122)
-        bb8():
-          CondBranchHasType v10, ObjectSubclass[class_exact:B], bb9(), bb10()
         bb9():
+          CondBranchHasType v10, ObjectSubclass[class_exact:B], bb10(), bb5()
+        bb10():
           v28:ObjectSubclass[class_exact:B] = RefineType v10, ObjectSubclass[class_exact:B]
           PatchPoint NoSingletonClass(B@0x1088)
           PatchPoint MethodRedefined(B@0x1088, foo@0x1010, cme:0x1018)
@@ -29659,7 +30040,7 @@ mod hir_opt_tests {
           v136:NilClass = Const Value(nil)
           PopInlineFrame
           Jump bb4(v136)
-        bb10():
+        bb5():
           v31:BasicObject = Send v10, 0x1060, :foo # SendFallbackReason: Send: polymorphic fallback
           Jump bb4(v31)
         bb4(v15:BasicObject):
@@ -29701,8 +30082,8 @@ mod hir_opt_tests {
         bb3(v9:BasicObject, v10:BasicObject):
           v15:CPtr = LoadSP
           StoreField v15, :obj@0x1000, v10
-          CondBranchHasType v10, ObjectSubclass[class_exact:C], bb5(), bb6()
-        bb5():
+          CondBranchHasType v10, ObjectSubclass[class_exact:C], bb6(), bb7()
+        bb6():
           v21:ObjectSubclass[class_exact:C] = RefineType v10, ObjectSubclass[class_exact:C]
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, foo@0x1010, cme:0x1018)
@@ -29718,9 +30099,9 @@ mod hir_opt_tests {
           PopInlineFrame
           PopInlineFrame
           Jump bb4(v113)
-        bb6():
-          CondBranchHasType v10, ObjectSubclass[class_exact:A], bb7(), bb8()
         bb7():
+          CondBranchHasType v10, ObjectSubclass[class_exact:A], bb8(), bb9()
+        bb8():
           v26:ObjectSubclass[class_exact:A] = RefineType v10, ObjectSubclass[class_exact:A]
           PatchPoint NoSingletonClass(A@0x1088)
           PatchPoint MethodRedefined(A@0x1088, foo@0x1010, cme:0x1018)
@@ -29736,9 +30117,9 @@ mod hir_opt_tests {
           PopInlineFrame
           PopInlineFrame
           Jump bb4(v130)
-        bb8():
-          CondBranchHasType v10, ObjectSubclass[class_exact:B], bb9(), bb10()
         bb9():
+          CondBranchHasType v10, ObjectSubclass[class_exact:B], bb10(), bb5()
+        bb10():
           v31:ObjectSubclass[class_exact:B] = RefineType v10, ObjectSubclass[class_exact:B]
           PatchPoint NoSingletonClass(B@0x1090)
           PatchPoint MethodRedefined(B@0x1090, foo@0x1010, cme:0x1018)
@@ -29754,7 +30135,7 @@ mod hir_opt_tests {
           PopInlineFrame
           PopInlineFrame
           Jump bb4(v147)
-        bb10():
+        bb5():
           v34:BasicObject = Send v10, 0x1060, :foo # SendFallbackReason: Send: polymorphic fallback
           Jump bb4(v34)
         bb4(v18:BasicObject):
@@ -29841,22 +30222,22 @@ mod hir_opt_tests {
           v51:BasicObject = LoadField v20, :VM_ENV_DATA_INDEX_SPECVAL@0x1004
           Jump bb6(v51, v13)
         bb6(v18:BasicObject, v19:BasicObject):
-          CondBranchHasType v12, ObjectSubclass[class_exact:B], bb15(), bb16()
-        bb15():
+          CondBranchHasType v12, ObjectSubclass[class_exact:B], bb16(), bb17()
+        bb16():
           v74:NilClass = GuardBitEquals v18, Value(nil) recompile
           PatchPoint NoSingletonClass(B@0x1010)
           PatchPoint MethodRedefined(B@0x1010, foo@0x1018, cme:0x1020)
           v79:Fixnum[43] = Const Value(43)
           Jump bb14(v79)
-        bb16():
-          CondBranchHasType v12, ObjectSubclass[class_exact:A], bb17(), bb18()
         bb17():
+          CondBranchHasType v12, ObjectSubclass[class_exact:A], bb18(), bb15()
+        bb18():
           v80:NilClass = GuardBitEquals v18, Value(nil) recompile
           PatchPoint NoSingletonClass(A@0x1048)
           PatchPoint MethodRedefined(A@0x1048, foo@0x1018, cme:0x1050)
           v85:Fixnum[42] = Const Value(42)
           Jump bb14(v85)
-        bb18():
+        bb15():
           v65:BasicObject = Send v12, &block, :foo, v18 # SendFallbackReason: Send: polymorphic fallback
           Jump bb14(v65)
         bb14(v54:BasicObject):
