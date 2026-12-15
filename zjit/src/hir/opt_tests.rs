@@ -2499,7 +2499,6 @@ mod hir_opt_tests {
         // (String) call and defeat the race we need.
         set_call_threshold(31);
         set_num_profiles(1);
-        set_max_versions(2);
         set_inline_threshold(0);
         eval(r#"
             class FakeURI; end
@@ -2517,7 +2516,10 @@ mod hir_opt_tests {
             u = FakeURI.new
             encs = [A.new, B.new]
             i = 0
-            while i < 3000
+            # Stop before the next "zz" call would invalidate the nil-profiled version. The
+            # final version would branch on `mode == nil` rather than guard, leaving the raise
+            # block live.
+            while i < 31
               enc  = encs[i % 2]
               mode = (i % 31 == 0) ? "zz" : nil
               begin; open_uri(u, enc, mode); rescue ArgumentError; end
@@ -2547,15 +2549,15 @@ mod hir_opt_tests {
         bb9():
           PatchPoint NoSingletonClass(A@0x1008)
           PatchPoint MethodRedefined(A@0x1008, foo@0x1010, cme:0x1018)
-          v179:Fixnum[1] = Const Value(1)
-          Jump bb7(v179)
+          v189:Fixnum[1] = Const Value(1)
+          Jump bb7(v189)
         bb10():
           CondBranchHasType v15, ObjectSubclass[class_exact:B], bb11(), bb8()
         bb11():
           PatchPoint NoSingletonClass(B@0x1040)
           PatchPoint MethodRedefined(B@0x1040, foo@0x1010, cme:0x1048)
-          v183:Fixnum[2] = Const Value(2)
-          Jump bb7(v183)
+          v193:Fixnum[2] = Const Value(2)
+          Jump bb7(v193)
         bb8():
           v32:BasicObject = Send v15, :foo # SendFallbackReason: Send: polymorphic fallback
           Jump bb7(v32)
@@ -2563,10 +2565,10 @@ mod hir_opt_tests {
           PatchPoint NoEPEscape(open_uri)
           v40:NilClass = Const Value(nil)
           PatchPoint MethodRedefined(NilClass@0x1070, ==@0x1078, cme:0x1080)
-          v186:NilClass = GuardType v16, NilClass recompile
-          v140:StaticSymbol[:ok] = Const Value(VALUE(0x10a8))
+          v196:NilClass = GuardType v16, NilClass recompile
+          v150:StaticSymbol[:ok] = Const Value(VALUE(0x10a8))
           CheckInterrupts
-          Return v140
+          Return v150
         ");
     }
 
@@ -13451,6 +13453,145 @@ mod hir_opt_tests {
           PatchPoint NoEPEscape(test)
           CheckInterrupts
           Return v15
+        ");
+    }
+
+    #[test]
+    fn test_final_version_dispatches_monomorphic_receiver_without_guard() {
+        // On the final version, a receiver guard can't recompile, so a miss would side-exit every
+        // time. Branch on the profiled class instead, and keep the fallback dynamic rather than
+        // guarding it for A too.
+        set_call_threshold(2);
+        set_num_profiles(1);
+        set_max_versions(2);
+        // Invalidate test itself rather than an inlined copy in the driving loop.
+        set_inline_threshold(0);
+        eval("
+            class A
+              def m
+                x = 1
+                x + 2
+              end
+            end
+            def test(o, n)
+              n + 1
+              o.m
+            end
+            o = A.new
+            # Profile n as a Fixnum, then invalidate that version with Floats.
+            10.times { test(o, 1) }
+            10.times { test(o, 1.0) }
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:9:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          v4:BasicObject = LoadField v2, :n@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :o@1
+          v9:BasicObject = LoadArg :n@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          v18:Fixnum[1] = Const Value(1)
+          CondBranchHasType v13, Flonum, bb6(), bb7()
+        bb6():
+          v24:Flonum = RefineType v13, Flonum
+          PatchPoint MethodRedefined(Float@0x1008, +@0x1010, cme:0x1018)
+          v56:Float = FloatAdd v24, v18
+          Jump bb4(v56)
+        bb7():
+          CondBranchHasType v13, Fixnum, bb8(), bb5()
+        bb8():
+          v29:Fixnum = RefineType v13, Fixnum
+          PatchPoint MethodRedefined(Integer@0x1040, +@0x1010, cme:0x1048)
+          v60:Fixnum = FixnumAdd v29, v18
+          Jump bb4(v60)
+        bb5():
+          v32:BasicObject = Send v13, :+, v18 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb4(v32)
+        bb4(v21:BasicObject):
+          CondBranchHasType v12, ObjectSubclass[class_exact:A], bb11(), bb10()
+        bb11():
+          v41:ObjectSubclass[class_exact:A] = RefineType v12, ObjectSubclass[class_exact:A]
+          PatchPoint NoSingletonClass(A@0x1070)
+          PatchPoint MethodRedefined(A@0x1070, m@0x1078, cme:0x1080)
+          v64:BasicObject = SendDirect v41, 0x0, :m (0x10a8)
+          Jump bb9(v64)
+        bb10():
+          v44:BasicObject = Send v12, :m # SendFallbackReason: Send: polymorphic fallback
+          Jump bb9(v44)
+        bb9(v38:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v38
+        ");
+    }
+
+    #[test]
+    fn test_final_version_doesnt_dispatch_on_unresolvable_class() {
+        // A has no #m, so a branch on A would hold a dynamic send on both sides.
+        set_call_threshold(2);
+        set_num_profiles(1);
+        set_max_versions(2);
+        // Invalidate test itself rather than an inlined copy in the driving loop.
+        set_inline_threshold(0);
+        eval("
+            class A
+              def method_missing(name) = 5
+            end
+            def test(o, n)
+              n + 1
+              o.m
+            end
+            o = A.new
+            # Profile n as a Fixnum, then invalidate that version with Floats.
+            10.times { test(o, 1) }
+            10.times { test(o, 1.0) }
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:6:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          v4:BasicObject = LoadField v2, :n@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :o@1
+          v9:BasicObject = LoadArg :n@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          v18:Fixnum[1] = Const Value(1)
+          CondBranchHasType v13, Flonum, bb6(), bb7()
+        bb6():
+          v24:Flonum = RefineType v13, Flonum
+          PatchPoint MethodRedefined(Float@0x1008, +@0x1010, cme:0x1018)
+          v49:Float = FloatAdd v24, v18
+          Jump bb4(v49)
+        bb7():
+          CondBranchHasType v13, Fixnum, bb8(), bb5()
+        bb8():
+          v29:Fixnum = RefineType v13, Fixnum
+          PatchPoint MethodRedefined(Integer@0x1040, +@0x1010, cme:0x1048)
+          v53:Fixnum = FixnumAdd v29, v18
+          Jump bb4(v53)
+        bb5():
+          v32:BasicObject = Send v13, :+, v18 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb4(v32)
+        bb4(v21:BasicObject):
+          v38:BasicObject = Send v12, :m # SendFallbackReason: Send: unsupported method type Null
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v38
         ");
     }
 
@@ -27801,7 +27942,7 @@ mod hir_opt_tests {
           v8:BasicObject = LoadArg :x@1
           Jump bb3(v7, v8)
         bb3(v11:HeapBasicObject, v12:BasicObject):
-          v74:NilClass = Const Value(nil)
+          v81:NilClass = Const Value(nil)
           v17:Fixnum[1] = Const Value(1)
           v20:CShape = LoadField v11, :shape_id@0x1001
           v21:CShape[0x1002] = Const CShape(0x1002)
@@ -27825,23 +27966,31 @@ mod hir_opt_tests {
         bb4():
           PatchPoint NoEPEscape(f)
           v43:Fixnum[1] = Const Value(1)
-          PatchPoint MethodRedefined(Integer@0x1008, +@0x1010, cme:0x1018)
-          v72:Fixnum = GuardType v12, Fixnum recompile
-          v73:Fixnum = FixnumAdd v72, v43
-          v53:CShape = LoadField v11, :shape_id@0x1001
-          v54:CShape[0x1002] = Const CShape(0x1002)
-          v55:CBool = IsBitEqual v53, v54
-          CondBranch v55, bb10(), bb11()
-        bb10():
-          StoreField v11, :@a@0x1003, v73
-          Jump bb9()
+          CondBranchHasType v12, Fixnum, bb11(), bb10()
         bb11():
-          SetIvar v11, :@a, v73
-          Jump bb9()
-        bb9():
+          v49:Fixnum = RefineType v12, Fixnum
+          PatchPoint MethodRedefined(Integer@0x1008, +@0x1010, cme:0x1018)
+          v80:Fixnum = FixnumAdd v49, v43
+          Jump bb9(v80)
+        bb10():
+          v52:BasicObject = Send v12, :+, v43 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb9(v52)
+        bb9(v46:BasicObject):
+          v60:CShape = LoadField v11, :shape_id@0x1001
+          v61:CShape[0x1002] = Const CShape(0x1002)
+          v62:CBool = IsBitEqual v60, v61
+          CondBranch v62, bb13(), bb14()
+        bb13():
+          StoreField v11, :@a@0x1003, v46
+          WriteBarrier v11, v46
+          Jump bb12()
+        bb14():
+          SetIvar v11, :@a, v46
+          Jump bb12()
+        bb12():
           PatchPoint NoEPEscape(f)
           CheckInterrupts
-          Return v73
+          Return v46
 
         fn f@<compiled>:4:
         bb1():

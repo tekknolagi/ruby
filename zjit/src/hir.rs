@@ -4487,8 +4487,21 @@ impl Function {
     }
 
     /// The receiver classes to split a send on, each with the profiled types seen for that class.
+    /// A polymorphic receiver gets one arm per class. On the final version, where a guard can't
+    /// recompile and would side-exit on every miss, a single-class receiver gets one arm and a
+    /// fallback instead of a guard.
     fn receiver_dispatch_arms(&self, profiles: &ProfileOracle, recv: InsnId, state: InsnId) -> Option<Vec<(Type, Vec<ProfiledType>)>> {
-        self.polymorphic_summary(profiles, recv, state).map(|summary| polymorphic_arms(&summary))
+        if let Some(summary) = self.polymorphic_summary(profiles, recv, state) {
+            return Some(polymorphic_arms(&summary));
+        }
+        if !self.policy.no_side_exits {
+            return None;
+        }
+        let summary = self.profile_summary(profiles, recv, state);
+        let single_class = summary.is_monomorphic()
+            || ((summary.is_polymorphic() || summary.is_skewed_polymorphic())
+                && Self::single_class_ignoring_slot_size(summary.buckets()).is_some());
+        single_class.then(|| polymorphic_arms(&summary))
     }
 
     /// The distinct shapes among `profiled_types` to branch on before calling `method`, an
