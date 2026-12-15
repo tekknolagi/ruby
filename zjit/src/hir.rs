@@ -5774,8 +5774,22 @@ impl Function {
                 }
                 let resolved = self.resolve(insn_id);
                 match resolved.insn(self) {
-                    &Insn::Send { recv, state, .. } => {
-                        let (klass, profiled_type) = match self.resolve_receiver_type(recv, self.type_of(recv), state) {
+                    &Insn::Send { recv, state, reason, .. } => {
+                        let resolution = if reason == SendPolymorphicFallback {
+                            // A polymorphic fallback only sees receivers that its dispatch arms
+                            // don't take, so a guard for a profiled type there would always fail.
+                            // Only specialize it for a statically known class.
+                            match self.type_of(recv).runtime_exact_ruby_class() {
+                                Some(class) => ReceiverTypeResolution::StaticallyKnown { class },
+                                None => {
+                                    self.push_insn_id(block, insn_id);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            self.resolve_receiver_type(recv, self.type_of(recv), state)
+                        };
+                        let (klass, profiled_type) = match resolution {
                             ReceiverTypeResolution::StaticallyKnown { class } => (class, None),
                             ReceiverTypeResolution::Monomorphic { profiled_type }
                             | ReceiverTypeResolution::SkewedPolymorphic { profiled_type } => (profiled_type.class(), Some(profiled_type)),

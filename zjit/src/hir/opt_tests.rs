@@ -13367,6 +13367,61 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_skewed_polymorphic_fallback_stays_dynamic() {
+        // 4 calls with A and 1 with B make a skewed polymorphic profile. A receiver reaches the
+        // fallback only if it's neither an A nor a B, so speculating there on the dominant A
+        // would side-exit on every call that reaches it.
+        set_call_threshold(6);
+        eval("
+            class A
+              def foo = 1
+            end
+            class B
+              def foo = 2
+            end
+            def test(o) = o.foo
+            a = A.new
+            4.times { test a }
+            test B.new
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:8:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :o@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          CondBranchHasType v10, ObjectSubclass[class_exact:A], bb6(), bb7()
+        bb6():
+          PatchPoint NoSingletonClass(A@0x1008)
+          PatchPoint MethodRedefined(A@0x1008, foo@0x1010, cme:0x1018)
+          v38:Fixnum[1] = Const Value(1)
+          Jump bb4(v38)
+        bb7():
+          CondBranchHasType v10, ObjectSubclass[class_exact:B], bb8(), bb5()
+        bb8():
+          PatchPoint NoSingletonClass(B@0x1040)
+          PatchPoint MethodRedefined(B@0x1040, foo@0x1010, cme:0x1048)
+          v42:Fixnum[2] = Const Value(2)
+          Jump bb4(v42)
+        bb5():
+          v26:BasicObject = Send v10, :foo # SendFallbackReason: Send: polymorphic fallback
+          Jump bb4(v26)
+        bb4(v15:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v15
+        ");
+    }
+
+    #[test]
     fn test_dont_optimize_attr_accessor_polymorphic() {
         set_call_threshold(3);
         eval("
@@ -27420,7 +27475,7 @@ mod hir_opt_tests {
           v8:BasicObject = LoadArg :x@1
           Jump bb3(v7, v8)
         bb3(v11:HeapBasicObject, v12:BasicObject):
-          v94:NilClass = Const Value(nil)
+          v90:NilClass = Const Value(nil)
           v17:Fixnum[1] = Const Value(1)
           v20:CShape = LoadField v11, :shape_id@0x1001
           v21:CShape[0x1002] = Const CShape(0x1002)
@@ -27458,11 +27513,9 @@ mod hir_opt_tests {
           v89:Float = FloatAdd v54, v43
           Jump bb9(v89)
         bb10():
-          PatchPoint MethodRedefined(Integer@0x1008, +@0x1010, cme:0x1018)
-          v92:Fixnum = GuardType v12, Fixnum recompile
-          v93:Fixnum = FixnumAdd v92, v43
-          Jump bb9(v93)
-        bb9(v46:Float|Fixnum):
+          v57:BasicObject = Send v12, :+, v43 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb9(v57)
+        bb9(v46:BasicObject):
           v65:CShape = LoadField v11, :shape_id@0x1001
           v66:CShape[0x1002] = Const CShape(0x1002)
           v67:CBool = IsBitEqual v65, v66
