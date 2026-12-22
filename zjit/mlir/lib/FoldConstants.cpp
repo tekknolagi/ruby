@@ -129,7 +129,7 @@ struct Folder {
 
   /// `make_equal_to(op, value)` and drop `op`.
   void replaceWith(Operation *op, Value value) {
-    op->getResult(0).replaceAllUsesWith(value);
+    replaceAllUses(op->getResult(0), value);
     op->erase();
   }
 

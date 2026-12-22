@@ -63,20 +63,26 @@ typedef struct {
  * is to be considered untouched. Either way `*out` is to be released with
  * zjit_mlir_free.
  *
- * The result is line based. Blocks appear in layout order, each followed by
- * its operations:
+ * Every operation in the input needs an integer `id` attribute, by which the
+ * result refers to it. The result is line based:
  *
+ *   N <number of operations that the passes created>
  *   B <block> <nparams> <param>...
  *   O <name> <def> <noperands> <value>... <nsuccessors> (<block> <nargs>)... (<key> <value>)...
+ *   E <value> <value>
  *
+ * Blocks (B) appear in layout order, each followed by its operations (O).
  * <block> is the position of the block in the input and a value is one of
- *   v<N>      the result of the input op whose `id` attribute is N
+ *   v<N>      the result of the input op with `id` N
  *   p<B>.<I>  parameter I (in the input) of block B
  *   n<K>      the result of the K-th op created by the passes
- * <def> says which op this is: v<N> for the input op with `id` N, n<K> for a
- * new op with a result and `-` for a new op without one. New ops are described
- * by key/value pairs: `kind` and `value` for Const, and `from` for a SideExit
- * that takes the place of the guard with `id` <value>.
+ * <def> says which op this is, as the name of its result (even if it has
+ * none). New ops are described by key/value pairs: `kind` and `value` for
+ * Const, and `from` for a SideExit that takes the place of the guard with
+ * `id` <value>.
+ *
+ * E lines come last and list, in order, each value that the passes replaced
+ * and what they replaced it with. Either may no longer be in the function.
  */
 int zjit_mlir_optimize(const char *text, size_t length, const zjit_mlir_vm *vm,
                        char **out);

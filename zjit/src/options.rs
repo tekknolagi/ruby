@@ -235,7 +235,13 @@ impl Default for Options {
             dump_hir_graphviz: None,
             dump_hir_iongraph: false,
             dump_mlir: None,
-            mlir: None,
+            // There is no command line in `make zjit-test`; ZJIT_MLIR=<path> stands in for
+            // --zjit-mlir there, to run the tests with the passes in libzjit-mlir.
+            mlir: if cfg!(test) {
+                std::env::var("ZJIT_MLIR").ok().and_then(|path| std::ffi::CString::new(path).ok())
+            } else {
+                None
+            },
             dump_hir_map: false,
             dump_lir: None,
             dump_disasm: None,

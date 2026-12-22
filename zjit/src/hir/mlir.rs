@@ -600,8 +600,17 @@ impl ValueRef {
 /// Which instruction an operation in the description is.
 enum OpRef {
     Existing(InsnId),
-    /// Created by the passes; with the number of its result if it has one
-    New(Option<usize>),
+    /// Created by the passes, by its number
+    New(usize),
+}
+
+/// What libzjit-mlir turned a function into.
+struct Description<'a> {
+    /// Number of operations that the passes created, including ones that are gone again
+    num_new: usize,
+    blocks: Vec<BlockDescription<'a>>,
+    /// Values that the passes replaced, and what with
+    replacements: Vec<(ValueRef, ValueRef)>,
 }
 
 struct OpDescription<'a> {
@@ -622,11 +631,15 @@ struct BlockDescription<'a> {
     ops: Vec<OpDescription<'a>>,
 }
 
-fn parse_description(text: &str) -> Option<Vec<BlockDescription<'_>>> {
+fn parse_description(text: &str) -> Option<Description<'_>> {
+    let mut num_new = 0;
     let mut blocks: Vec<BlockDescription> = vec![];
+    let mut replacements = vec![];
     for line in text.lines() {
         let mut tokens = line.split(' ');
         match tokens.next()? {
+            "N" => num_new = tokens.next()?.parse().ok()?,
+            "E" => replacements.push((ValueRef::parse(tokens.next()?)?, ValueRef::parse(tokens.next()?)?)),
             "B" => {
                 let block = tokens.next()?.parse().ok()?;
                 let num_params: usize = tokens.next()?.parse().ok()?;
@@ -637,13 +650,10 @@ fn parse_description(text: &str) -> Option<Vec<BlockDescription<'_>>> {
             }
             "O" => {
                 let name = tokens.next()?;
-                let def = match tokens.next()? {
-                    "-" => OpRef::New(None),
-                    token => match ValueRef::parse(token)? {
-                        ValueRef::Insn(insn_id) => OpRef::Existing(insn_id),
-                        ValueRef::New(number) => OpRef::New(Some(number)),
-                        ValueRef::Param(..) => return None,
-                    },
+                let def = match ValueRef::parse(tokens.next()?)? {
+                    ValueRef::Insn(insn_id) => OpRef::Existing(insn_id),
+                    ValueRef::New(number) => OpRef::New(number),
+                    ValueRef::Param(..) => return None,
                 };
                 let num_operands: usize = tokens.next()?.parse().ok()?;
                 let operands = (0..num_operands)
@@ -668,7 +678,7 @@ fn parse_description(text: &str) -> Option<Vec<BlockDescription<'_>>> {
             _ => return None,
         }
     }
-    Some(blocks)
+    Some(Description { num_new, blocks, replacements })
 }
 
 impl Function {
@@ -702,17 +712,18 @@ impl Function {
     /// in which the blocks were printed. Everything is checked before anything is changed, so
     /// that on error the function is as it was.
     fn import_mlir(&mut self, block_order: &[BlockId], description: &str) -> Result<(), String> {
-        let blocks = parse_description(description).ok_or("malformed description")?;
+        let Description { num_new, blocks, replacements } = parse_description(description).ok_or("malformed description")?;
 
         // Check
-        let mut num_new_values = 0;
-        let mut num_new_ops = 0;
         let value_ok = |value: &ValueRef| match *value {
             ValueRef::Insn(insn_id) => (insn_id.0 as usize) < self.insns.len(),
             ValueRef::Param(block, index) =>
                 block_order.get(block).is_some_and(|&block| index < self.blocks[block].params.len()),
-            ValueRef::New(_) => true,
+            ValueRef::New(number) => number < num_new,
         };
+        if !replacements.iter().all(|(from, to)| value_ok(from) && value_ok(to)) {
+            return Err("bad replacement".into());
+        }
         for block in &blocks {
             if block.block >= block_order.len() || !block.params.iter().all(value_ok) {
                 return Err("bad block".into());
@@ -738,10 +749,9 @@ impl Function {
                             _ => (num_operands, 0),
                         }
                     }
-                    OpRef::New(result) => {
-                        num_new_ops += 1;
-                        if let Some(number) = result {
-                            num_new_values = num_new_values.max(number + 1);
+                    OpRef::New(number) => {
+                        if number >= num_new {
+                            return Err("bad new operation".into());
                         }
                         match op.name {
                             "Const" => {
@@ -770,14 +780,11 @@ impl Function {
                 }
             }
         }
-        // Every new value must be defined by one of the new operations
-        if num_new_values > num_new_ops {
-            return Err("undefined new value".into());
-        }
-
         // Apply
         let old_params: Vec<Vec<InsnId>> = block_order.iter().map(|&block| self.blocks[block].params.clone()).collect();
-        let new_values: Vec<InsnId> = (0..num_new_values).map(|_| self.new_insn(Insn::Unreachable)).collect();
+        // Placeholders, also for the new operations that did not make it into the function:
+        // the replacements can mention those, so they need to pass for values
+        let new_values: Vec<InsnId> = (0..num_new).map(|_| self.new_insn(Insn::Const { val: Const::Value(Qnil) })).collect();
         let resolve = |value: ValueRef| match value {
             ValueRef::Insn(insn_id) => insn_id,
             ValueRef::Param(block, index) => old_params[block][index],
@@ -798,7 +805,7 @@ impl Function {
 
                 let (insn_id, mut insn) = match op.def {
                     OpRef::Existing(insn_id) => (insn_id, self.insns[insn_id.0 as usize].clone()),
-                    OpRef::New(result) => {
+                    OpRef::New(number) => {
                         let insn = match op.name {
                             "Const" => Insn::Const { val: const_from_bits(op.kind.unwrap(), op.value.unwrap()).unwrap() },
                             "FixnumRShift" => Insn::FixnumRShift { left: operands[0], right: operands[1] },
@@ -815,11 +822,7 @@ impl Function {
                             }
                             _ => unreachable!(),
                         };
-                        let insn_id = match result {
-                            Some(number) => new_values[number],
-                            None => self.new_insn(Insn::Unreachable),
-                        };
-                        (insn_id, insn)
+                        (new_values[number], insn)
                     }
                 };
                 match &mut insn {
@@ -848,6 +851,12 @@ impl Function {
             let block_id = block_order[block.block];
             self.blocks[block_id].params = block.params.iter().map(|&param| resolve(param)).collect();
             self.blocks[block_id].insns = insns;
+        }
+        // Profiles and the like are keyed by instruction, so the instructions that went away
+        // have to lead to what took their place, as they would after make_equal_to
+        for &(from, to) in &replacements {
+            let (from, to) = (resolve(from), resolve(to));
+            self.make_equal_to(from, to);
         }
         // The passes leave types behind on their side
         self.infer_types();

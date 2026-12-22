@@ -14,124 +14,42 @@ using namespace mlir;
 using namespace zjit;
 
 namespace {
-/// Names the values and blocks of the optimized function in terms of the
-/// input, which is all the caller knows about.
-class Describer {
-public:
-  /// Record where the blocks and their parameters are, before any pass runs.
-  /// The passes never create blocks or parameters, so a pointer seen here
-  /// cannot later come to mean something else.
-  explicit Describer(FuncOp func) {
-    unsigned blockIndex = 0;
-    for (Block &block : func.getBody()) {
-      blocks[&block] = blockIndex;
-      for (BlockArgument arg : block.getArguments())
-        params[arg] = {blockIndex, arg.getArgNumber()};
-      blockIndex++;
-    }
-  }
+/// Write what became of `func` in the format that InProcess.h documents.
+void describe(FuncOp func, const InProcessState &state, raw_ostream &os) {
+  os << "N " << state.numNewOps << "\n";
+  for (Block &block : func.getBody()) {
+    os << "B " << state.blocks.lookup(&block) << " " << block.getNumArguments();
+    for (BlockArgument arg : block.getArguments())
+      os << " " << state.nameOf(arg);
+    os << "\n";
+    for (Operation &op : block) {
+      StringRef name = op.getName().getStringRef();
+      name.consume_front("zjit.");
+      os << "O " << name << " " << state.nameOf(&op);
 
-  bool describe(FuncOp func, raw_ostream &os, std::string &error) {
-    // Number the new ops first, since a use can come before its definition
-    // in layout order.
-    unsigned numNew = 0;
-    for (Block &block : func.getBody())
-      for (Operation &op : block)
-        if (!originOf(&op) && op.getNumResults() == 1)
-          newOps[&op] = numNew++;
+      os << " " << op.getNumOperands();
+      for (Value operand : op.getOperands())
+        os << " " << state.nameOf(operand);
 
-    for (Block &block : func.getBody()) {
-      auto blockIt = blocks.find(&block);
-      if (blockIt == blocks.end()) {
-        error = "the passes created a block";
-        return false;
-      }
-      os << "B " << blockIt->second << " " << block.getNumArguments();
-      for (BlockArgument arg : block.getArguments()) {
-        os << " ";
-        if (!value(arg, os, error))
-          return false;
+      os << " " << op.getNumSuccessors();
+      bool carriesArgs = !llvm::isa<EntriesOp>(op);
+      for (unsigned i = 0, e = op.getNumSuccessors(); i < e; i++)
+        os << " " << state.blocks.lookup(op.getSuccessor(i)) << " "
+           << (carriesArgs ? Edge{&op, i}.numArgs() : 0);
+
+      if (op.getAttrOfType<IntegerAttr>("id").getInt() < 0) {
+        if (llvm::isa<ConstOp>(op))
+          os << " kind " << op.getAttrOfType<StringAttr>("kind").getValue()
+             << " value " << op.getAttrOfType<IntegerAttr>("value").getInt();
+        else if (auto from = op.getAttrOfType<IntegerAttr>("from"))
+          os << " from " << from.getInt();
       }
       os << "\n";
-      for (Operation &op : block)
-        if (!operation(&op, os, error))
-          return false;
     }
-    return true;
   }
-
-private:
-  static std::optional<int64_t> originOf(Operation *op) {
-    if (auto id = op->getAttrOfType<IntegerAttr>("id"))
-      return id.getInt();
-    return std::nullopt;
-  }
-
-  bool value(Value v, raw_ostream &os, std::string &error) {
-    if (auto arg = llvm::dyn_cast<BlockArgument>(v)) {
-      auto it = params.find(arg);
-      if (it == params.end()) {
-        error = "the passes created a block parameter";
-        return false;
-      }
-      os << "p" << it->second.first << "." << it->second.second;
-      return true;
-    }
-    Operation *def = v.getDefiningOp();
-    if (std::optional<int64_t> id = originOf(def))
-      os << "v" << *id;
-    else
-      os << "n" << newOps.lookup(def);
-    return true;
-  }
-
-  bool operation(Operation *op, raw_ostream &os, std::string &error) {
-    StringRef name = op->getName().getStringRef();
-    name.consume_front("zjit.");
-    os << "O " << name << " ";
-    std::optional<int64_t> id = originOf(op);
-    if (id)
-      os << "v" << *id;
-    else if (op->getNumResults() == 1)
-      os << "n" << newOps.lookup(op);
-    else
-      os << "-";
-
-    os << " " << op->getNumOperands();
-    for (Value operand : op->getOperands()) {
-      os << " ";
-      if (!value(operand, os, error))
-        return false;
-    }
-
-    os << " " << op->getNumSuccessors();
-    bool carriesArgs = !llvm::isa<EntriesOp>(op);
-    for (unsigned i = 0, e = op->getNumSuccessors(); i < e; i++) {
-      auto it = blocks.find(op->getSuccessor(i));
-      if (it == blocks.end()) {
-        error = "the passes created a block";
-        return false;
-      }
-      os << " " << it->second << " "
-         << (carriesArgs ? Edge{op, i}.numArgs() : 0);
-    }
-
-    if (!id) {
-      if (llvm::isa<ConstOp>(op)) {
-        os << " kind " << op->getAttrOfType<StringAttr>("kind").getValue()
-           << " value " << op->getAttrOfType<IntegerAttr>("value").getInt();
-      } else if (auto from = op->getAttrOfType<IntegerAttr>("from")) {
-        os << " from " << from.getInt();
-      }
-    }
-    os << "\n";
-    return true;
-  }
-
-  llvm::DenseMap<Block *, unsigned> blocks;
-  llvm::DenseMap<Value, std::pair<unsigned, unsigned>> params;
-  llvm::DenseMap<Operation *, unsigned> newOps;
-};
+  for (const auto &[from, to] : state.replacements)
+    os << "E " << from << " " << to << "\n";
+}
 
 MLIRContext &context() {
   // ZJIT compiles one function at a time while holding the VM lock
@@ -173,18 +91,22 @@ bool optimize(StringRef text, const zjit_mlir_vm *vm, std::string &out) {
   if (!rt.load(*module))
     return fail("bad zjit.runtime attribute");
 
-  Describer describer(func);
-  if (failed(runPipeline(func, rt)))
+  for (Block &block : func.getBody())
+    for (Operation &op : block)
+      if (!op.getAttrOfType<IntegerAttr>("id"))
+        return fail("an operation has no id");
+
+  InProcessState state(func);
+  inProcess = &state;
+  LogicalResult result = runPipeline(func, rt);
+  inProcess = nullptr;
+  if (failed(result))
     return fail("pipeline failed");
   if (failed(verify(*module)))
     return fail("the optimized function does not verify");
 
-  std::string error;
   llvm::raw_string_ostream os(out);
-  if (!describer.describe(func, os, error)) {
-    out.clear();
-    return fail(error);
-  }
+  describe(func, state, os);
   return true;
 }
 } // namespace

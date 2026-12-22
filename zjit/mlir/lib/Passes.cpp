@@ -143,7 +143,7 @@ void removeTrivialBlockParams(FuncOp func, const Runtime &rt) {
               isSpecialConst(*obj) ? Ty::fromImmediate(*obj) : paramType;
           Value constant =
               createConst(builder, func.getLoc(), "Value", *obj, constType);
-          param.replaceAllUsesWith(constant);
+          replaceAllUses(param, constant);
           replacedBy[param] = constant;
           trivialIndices.push_back(idx);
           changed = true;
@@ -155,7 +155,7 @@ void removeTrivialBlockParams(FuncOp func, const Runtime &rt) {
         BlockArgument param = block->getArgument(idx);
         Value replacement = resolve(states[idx].value);
         assert(replacement != param && "block param defined only by itself");
-        param.replaceAllUsesWith(replacement);
+        replaceAllUses(param, replacement);
         replacedBy[param] = replacement;
         changed = true;
       }
@@ -232,7 +232,7 @@ void optimizeLoadStore(FuncOp func, const Runtime &rt) {
         if (auto cachedLoad = cached.getDefiningOp<LoadFieldOp>())
           canForward = returnTypeOf(cachedLoad).isSubtype(rt, returnTypeOf(op));
         if (canForward) {
-          load.getResult().replaceAllUsesWith(cached);
+          replaceAllUses(load.getResult(), cached);
           op->erase();
         }
       } else if (llvm::isa<WriteBarrierOp, StringCoderangeOp>(op)) {
@@ -304,7 +304,7 @@ static bool absorbDstBlock(const llvm::DenseMap<Block *, unsigned> &numInEdges,
   // Link up params with block args.
   assert(jump->getNumOperands() == target->getNumArguments());
   for (unsigned i = 0, e = target->getNumArguments(); i < e; ++i)
-    target->getArgument(i).replaceAllUsesWith(jump->getOperand(i));
+    replaceAllUses(target->getArgument(i), jump->getOperand(i));
   jump->erase();
   block->getOperations().splice(block->end(), target->getOperations());
   return true;

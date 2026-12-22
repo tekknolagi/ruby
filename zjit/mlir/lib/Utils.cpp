@@ -104,6 +104,39 @@ llvm::SmallVector<Edge, 2> outgoingEdges(Block *block) {
   return edges;
 }
 
+InProcessState *zjit::inProcess = nullptr;
+
+InProcessState::InProcessState(FuncOp func) {
+  unsigned blockIndex = 0;
+  for (Block &block : func.getBody()) {
+    blocks[&block] = blockIndex;
+    for (BlockArgument arg : block.getArguments())
+      params[arg] = {blockIndex, arg.getArgNumber()};
+    blockIndex++;
+  }
+}
+
+std::string InProcessState::nameOf(Operation *op) const {
+  int64_t id = op->getAttrOfType<IntegerAttr>("id").getInt();
+  return id >= 0 ? "v" + std::to_string(id) : "n" + std::to_string(-id - 1);
+}
+
+std::string InProcessState::nameOf(Value value) const {
+  if (llvm::isa<BlockArgument>(value)) {
+    std::pair<unsigned, unsigned> param = params.lookup(value);
+    return "p" + std::to_string(param.first) + "." +
+           std::to_string(param.second);
+  }
+  return nameOf(value.getDefiningOp());
+}
+
+void zjit::replaceAllUses(Value from, Value to) {
+  if (inProcess)
+    inProcess->replacements.push_back(
+        {inProcess->nameOf(from), inProcess->nameOf(to)});
+  from.replaceAllUsesWith(to);
+}
+
 Operation *createOp(OpBuilder &builder, Location loc, StringRef name,
                     llvm::ArrayRef<Value> operands,
                     llvm::ArrayRef<Type> resultTypes,
@@ -113,6 +146,9 @@ Operation *createOp(OpBuilder &builder, Location loc, StringRef name,
   state.addOperands(operands);
   state.addTypes(resultTypes);
   state.addAttributes(attrs);
+  if (inProcess)
+    state.addAttribute("id", builder.getI64IntegerAttr(
+                                 -static_cast<int64_t>(++inProcess->numNewOps)));
   for (Block *successor : successors)
     state.addSuccessors(successor);
   return builder.create(state);
