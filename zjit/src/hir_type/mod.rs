@@ -185,6 +185,40 @@ impl<'a> std::fmt::Display for TypePrinter<'a> {
     }
 }
 
+/// Print adaptor that writes a [`Type`] in the syntax of the MLIR `zjit` dialect
+/// (`!zjit.t<Fixnum|NilClass, obj = 0x...>`). Unlike [`TypePrinter`], it never consults the VM.
+pub struct MlirTypePrinter(Type);
+
+impl std::fmt::Display for MlirTypePrinter {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let ty = self.0;
+        write!(f, "!zjit.t<")?;
+        let mut bits = ty.type_bits();
+        if let Some((name, _)) = bits::AllBitPatterns.iter().find(|(_, pattern)| *pattern == bits) {
+            write!(f, "{name}")?;
+        } else {
+            let mut sep = "";
+            for (name, pattern) in bits::AllBitPatterns {
+                if bits == 0 { break; }
+                if (bits & pattern) == pattern {
+                    write!(f, "{sep}{name}")?;
+                    sep = "|";
+                    bits &= !pattern;
+                }
+            }
+        }
+        match ty.spec() {
+            Specialization::Any | Specialization::Empty => {}
+            Specialization::Type(val) => write!(f, ", class = {:#x}", val.0)?,
+            Specialization::TypeExact(val) => write!(f, ", class_exact = {:#x}", val.0)?,
+            Specialization::Object(val) => write!(f, ", obj = {:#x}", val.0)?,
+            Specialization::Int(val) => write!(f, ", int = {}", val as i64)?,
+            Specialization::Double(val) => write!(f, ", double = {:#x}", val.to_bits())?,
+        }
+        write!(f, ">")
+    }
+}
+
 impl std::fmt::Display for Type {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         self.print(&PtrPrintMap::identity()).fmt(f)
@@ -670,6 +704,11 @@ impl Type {
 
     pub fn is_immediate(&self) -> bool {
         self.is_subtype(types::Immediate)
+    }
+
+    /// Print in the syntax of the MLIR `zjit` dialect.
+    pub fn print_mlir(self) -> MlirTypePrinter {
+        MlirTypePrinter(self)
     }
 
     pub fn print(self, ptr_map: &PtrPrintMap) -> TypePrinter<'_> {

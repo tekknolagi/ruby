@@ -123,6 +123,10 @@ pub struct Options {
     /// Dump High-level IR in Iongraph JSON format after optimization to /tmp/zjit-iongraph-{$PID}
     pub dump_hir_iongraph: bool,
 
+    /// Dump High-level IR as MLIR (`zjit` dialect) into the given directory: each function
+    /// before and after the VM-independent part of every optimization pipeline iteration.
+    pub dump_mlir: Option<std::path::PathBuf>,
+
     /// Add line number mappings to HIR.
     pub dump_hir_map: bool,
 
@@ -226,6 +230,7 @@ impl Default for Options {
             dump_hir_file: None,
             dump_hir_graphviz: None,
             dump_hir_iongraph: false,
+            dump_mlir: None,
             dump_hir_map: false,
             dump_lir: None,
             dump_disasm: None,
@@ -615,6 +620,13 @@ fn parse_option(str_ptr: *const std::os::raw::c_char) -> Option<()> {
         }
 
         ("dump-hir-iongraph", "") => options.dump_hir_iongraph = true,
+
+        ("dump-mlir", dir) if !dir.is_empty() => {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                eprintln!("Failed to create directory '{dir}': {e}");
+            }
+            options.dump_mlir = Some(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into()));
+        }
 
         ("dump-lir", "") => options.dump_lir = Some(HashSet::from([DumpLIR::init])),
         ("dump-lir", filters) => {

@@ -21,6 +21,7 @@ use SendFallbackReason::*;
 
 pub(crate) mod tests;
 mod opt_tests;
+mod mlir;
 
 #[allow(unused_macros)]
 macro_rules! hir_comment {
@@ -8658,6 +8659,7 @@ impl Function {
         // disabled in order to optimize the results of the last inlining operation.
         let inline_max_iterations = get_option!(inline_max_iterations);
         let mut has_ever_inlined = false;
+        let mlir_dump = mlir::MlirDump::new(self);
         for iteration in 0..=inline_max_iterations {
             // Function is assumed to have types inferred already
             run_pass!(type_specialize);
@@ -8670,6 +8672,9 @@ impl Function {
             };
             has_ever_inlined |= did_inline;
             run_pass!(convert_no_profile_sends);
+            if let Some(dump) = &mlir_dump {
+                dump.write(self, iteration, "in", has_ever_inlined);
+            }
             run_pass!(remove_trivial_block_params);
             run_pass!(optimize_load_store);
             run_pass!(canonicalize);
@@ -8681,6 +8686,9 @@ impl Function {
                 run_pass!(eliminate_empty_inline_frames);
             }
             run_pass!(eliminate_dead_code);
+            if let Some(dump) = &mlir_dump {
+                dump.write(self, iteration, "out", has_ever_inlined);
+            }
 
             if !did_inline {
                 break;
