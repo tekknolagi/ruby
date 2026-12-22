@@ -706,6 +706,21 @@ impl Type {
         self.is_subtype(types::Immediate)
     }
 
+    /// The type as libzjit-mlir represents it: bits, kind of specialization (in the order of
+    /// `Specialization`) and the specialization itself.
+    pub fn mlir_parts(self) -> (u64, u8, u64) {
+        let (spec_kind, spec_value) = match self.spec() {
+            Specialization::Any => (0, 0),
+            Specialization::Type(class) => (1, class.0 as u64),
+            Specialization::TypeExact(class) => (2, class.0 as u64),
+            Specialization::Object(object) => (3, object.0 as u64),
+            Specialization::Int(int) => (4, int),
+            Specialization::Double(double) => (5, double.to_bits()),
+            Specialization::Empty => (6, 0),
+        };
+        (self.type_bits(), spec_kind, spec_value)
+    }
+
     /// Print in the syntax of the MLIR `zjit` dialect.
     pub fn print_mlir(self) -> MlirTypePrinter {
         MlirTypePrinter(self)

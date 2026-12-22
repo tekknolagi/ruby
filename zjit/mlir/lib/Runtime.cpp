@@ -71,16 +71,16 @@ VALUE Runtime::builtin(StringRef cName) const {
   return it->second;
 }
 
-const Runtime::Object &Runtime::lookup(VALUE addr) const {
+const Runtime::Object *Runtime::lookup(VALUE addr) const {
   auto it = objects.find(addr);
-  if (it == objects.end()) {
-    std::string message;
-    llvm::raw_string_ostream os(message);
-    os << "zjit.runtime has no facts about object "
-       << llvm::format_hex(addr, 1);
-    llvm::report_fatal_error(StringRef(message));
-  }
-  return it->second;
+  return it == objects.end() ? nullptr : &it->second;
+}
+
+void Runtime::missing(VALUE addr) const {
+  std::string message;
+  llvm::raw_string_ostream os(message);
+  os << "zjit.runtime has no facts about object " << llvm::format_hex(addr, 1);
+  llvm::report_fatal_error(StringRef(message));
 }
 
 VALUE Runtime::classOf(VALUE object) const {
@@ -96,15 +96,33 @@ VALUE Runtime::classOf(VALUE object) const {
     return builtin("rb_cTrueClass");
   if (object == Qfalse)
     return builtin("rb_cFalseClass");
-  return lookup(object).klass;
+  if (const Object *known = lookup(object))
+    return known->klass;
+  if (vm)
+    return vm->class_of(object);
+  missing(object);
 }
 
 ClassRelationship Runtime::classRelationship(VALUE self, VALUE other) const {
   if (self == other)
     return ClassRelationship::Subclass;
-  if (llvm::is_contained(lookup(self).ancestors, other))
+  const Object *selfObject = lookup(self);
+  const Object *otherObject = lookup(other);
+  if (selfObject && otherObject) {
+    if (llvm::is_contained(selfObject->ancestors, other))
+      return ClassRelationship::Subclass;
+    if (llvm::is_contained(otherObject->ancestors, self))
+      return ClassRelationship::Superclass;
+    return ClassRelationship::NoRelation;
+  }
+  if (!vm)
+    missing(selfObject ? other : self);
+  switch (vm->class_relationship(self, other)) {
+  case 0:
     return ClassRelationship::Subclass;
-  if (llvm::is_contained(lookup(other).ancestors, self))
+  case 1:
     return ClassRelationship::Superclass;
-  return ClassRelationship::NoRelation;
+  default:
+    return ClassRelationship::NoRelation;
+  }
 }

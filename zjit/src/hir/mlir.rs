@@ -126,6 +126,7 @@ fn const_from_bits(kind: &str, bits: i64) -> Option<Const> {
         "Value" => Some(Const::Value(VALUE(bits as usize))),
         "CBool" => Some(Const::CBool(bits != 0)),
         "CInt64" => Some(Const::CInt64(bits)),
+        "CShape" => Some(Const::CShape(ShapeId(bits as u32))),
         _ => None,
     }
 }
@@ -358,6 +359,13 @@ impl<'a> MlirPrinter<'a> {
     /// Must not allocate or call into Ruby.
     fn runtime_facts(&self) -> String {
         let builtins = builtin_classes();
+        if self.in_process {
+            // libzjit-mlir asks the VM about objects as it goes
+            let builtins: Vec<String> = builtins.iter()
+                .map(|(name, class)| format!("{name} = {}", unsafe { **class }.0 as i64))
+                .collect();
+            return format!("{{builtins = {{{}}}}}", builtins.join(", "));
+        }
         // Addresses of the objects to describe
         let mut objects: BTreeSet<usize> = BTreeSet::new();
         for (_, class) in builtins {
@@ -435,7 +443,7 @@ fn class_name(class: VALUE) -> Option<String> {
 
 /// libzjit-mlir (see zjit/mlir), loaded with `--zjit-mlir=<path>`.
 struct MlirLibrary {
-    optimize: unsafe extern "C" fn(text: *const u8, length: usize, out: *mut *mut c_char) -> c_int,
+    optimize: unsafe extern "C" fn(text: *const u8, length: usize, vm: *const MlirVm, out: *mut *mut c_char) -> c_int,
     free: unsafe extern "C" fn(out: *mut c_char),
 }
 
@@ -476,11 +484,91 @@ impl MlirLibrary {
     /// format of the result.
     fn optimize(&self, text: &str) -> Result<String, String> {
         let mut out: *mut c_char = std::ptr::null_mut();
-        let status = unsafe { (self.optimize)(text.as_ptr(), text.len(), &mut out) };
+        let status = unsafe { (self.optimize)(text.as_ptr(), text.len(), &VM, &mut out) };
         let result = unsafe { std::ffi::CStr::from_ptr(out) }.to_string_lossy().into_owned();
         unsafe { (self.free)(out) };
         if status == 0 { Ok(result) } else { Err(result) }
     }
+}
+
+/// `zjit_mlir_const` in InProcess.h.
+#[repr(C)]
+struct MlirConst {
+    kind: u8,
+    bits: i64,
+    type_bits: u64,
+    spec_kind: u8,
+    spec_value: u64,
+}
+
+/// `zjit_mlir_vm` in InProcess.h: what libzjit-mlir asks the VM.
+#[repr(C)]
+struct MlirVm {
+    class_of: extern "C" fn(object: u64) -> u64,
+    class_relationship: extern "C" fn(class: u64, other: u64) -> c_int,
+    fold: extern "C" fn(what: c_int, a: u64, b: i64, result: *mut MlirConst) -> c_int,
+}
+
+static VM: MlirVm = MlirVm { class_of: vm_class_of, class_relationship: vm_class_relationship, fold: vm_fold };
+
+extern "C" fn vm_class_of(object: u64) -> u64 {
+    class_of(VALUE(object as usize)).map_or(0, |class| class.0 as u64)
+}
+
+extern "C" fn vm_class_relationship(class: u64, other: u64) -> c_int {
+    match VALUE(class as usize).is_subclass_of(VALUE(other as usize)) {
+        ClassRelationship::Subclass => 0,
+        ClassRelationship::Superclass => 1,
+        ClassRelationship::NoRelation => 2,
+    }
+}
+
+/// The folds in `Function::fold_constants` that look inside a Ruby object. `what` is a
+/// `zjit_mlir_fold`.
+extern "C" fn vm_fold(what: c_int, a: u64, b: i64, result: *mut MlirConst) -> c_int {
+    let object = VALUE(a as usize);
+    if !object.is_frozen() {
+        return 0;
+    }
+    let constant = match what {
+        0 => {
+            let pointer: *const u32 = object.as_ptr();
+            let shape = ShapeId(unsafe { pointer.byte_add(b as usize).read() });
+            if !unsafe { rb_jit_frozen_obj_ivar_layout_stable_p(object) } {
+                return 0;
+            }
+            Const::CShape(shape)
+        }
+        1 => Const::CInt64(unsafe { rb_jit_array_len(object) }),
+        2 => {
+            let other = VALUE(b as usize);
+            if !other.is_frozen() {
+                return 0;
+            }
+            Const::Value(unsafe { rb_yarv_str_eql_internal(object, other) })
+        }
+        3 => Const::Value(unsafe { rb_yarv_ary_entry_internal(object, b) }),
+        4 => {
+            // Leaves the value as nil when the index is out of bounds
+            let mut value = Qnil;
+            unsafe { rb_zjit_array_aref_with_adjusted_index(object, b, &mut value) };
+            Const::Value(value)
+        }
+        5 => match static_symbol_hash_lookup(object, VALUE(b as usize)) {
+            Some(value) => Const::Value(value),
+            None => return 0,
+        },
+        _ => return 0,
+    };
+    let kind = match constant {
+        Const::Value(_) => 0,
+        Const::CInt64(_) => 1,
+        Const::CShape(_) => 2,
+        _ => unreachable!(),
+    };
+    let (type_bits, spec_kind, spec_value) = Type::from_const(constant).mlir_parts();
+    unsafe { result.write(MlirConst { kind, bits: const_bits(constant), type_bits, spec_kind, spec_value }) };
+    1
 }
 
 /// A value in the description of an optimized function.

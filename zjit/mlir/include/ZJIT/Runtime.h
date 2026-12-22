@@ -4,15 +4,18 @@
 // the addresses of builtin classes. `zjit-opt` runs out of process, so the
 // exporter snapshots the facts each function's types depend on into a module
 // attribute (`zjit.runtime`) and this class answers queries from that snapshot.
+// Inside ZJIT (see InProcess.h) it asks the VM about whatever the snapshot
+// does not cover.
 //
-// A query about an object the snapshot does not cover is a fatal error rather
-// than a guess: a wrong answer would silently miscompile.
+// Without a VM, a query about an object the snapshot does not cover is a fatal
+// error rather than a guess: a wrong answer would silently miscompile.
 //
 //===----------------------------------------------------------------------===//
 
 #ifndef ZJIT_RUNTIME_H
 #define ZJIT_RUNTIME_H
 
+#include "ZJIT/InProcess.h"
 #include "ZJIT/Lattice.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
@@ -39,6 +42,10 @@ public:
   /// empty runtime, which is enough for IR that only mentions immediates.
   bool load(mlir::ModuleOp module);
 
+  /// The live VM, when running inside ZJIT.
+  void setVM(const zjit_mlir_vm *vm) { this->vm = vm; }
+  const zjit_mlir_vm *getVM() const { return vm; }
+
   void addObject(VALUE addr, Object object) { objects[addr] = std::move(object); }
   void setBuiltin(llvm::StringRef cName, VALUE klass) { builtins[cName] = klass; }
 
@@ -50,7 +57,10 @@ public:
   ClassRelationship classRelationship(VALUE self, VALUE other) const;
 
 private:
-  const Object &lookup(VALUE addr) const;
+  const Object *lookup(VALUE addr) const;
+  [[noreturn]] void missing(VALUE addr) const;
+
+  const zjit_mlir_vm *vm = nullptr;
 
   llvm::DenseMap<VALUE, Object> objects;
   llvm::StringMap<VALUE> builtins;

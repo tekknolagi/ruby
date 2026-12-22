@@ -143,7 +143,7 @@ MLIRContext &context() {
   return *instance;
 }
 
-bool optimize(StringRef text, std::string &out) {
+bool optimize(StringRef text, const zjit_mlir_vm *vm, std::string &out) {
   MLIRContext &ctx = context();
   std::string diagnostics;
   ScopedDiagnosticHandler handler(&ctx, [&](Diagnostic &diagnostic) {
@@ -169,6 +169,7 @@ bool optimize(StringRef text, std::string &out) {
   if (!func)
     return fail("no zjit.func in the module");
   Runtime rt;
+  rt.setVM(vm);
   if (!rt.load(*module))
     return fail("bad zjit.runtime attribute");
 
@@ -188,9 +189,10 @@ bool optimize(StringRef text, std::string &out) {
 }
 } // namespace
 
-int zjit_mlir_optimize(const char *text, size_t length, char **out) {
+int zjit_mlir_optimize(const char *text, size_t length, const zjit_mlir_vm *vm,
+                       char **out) {
   std::string result;
-  bool ok = optimize(StringRef(text, length), result);
+  bool ok = optimize(StringRef(text, length), vm, result);
   *out = strdup(result.c_str());
   return ok ? 0 : 1;
 }

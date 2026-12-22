@@ -155,6 +155,25 @@ struct Folder {
     needsVM = true;
   }
 
+  /// Replace `op` with what the VM says it evaluates to, if the VM is there
+  /// and can tell. `what` is a zjit_mlir_fold.
+  void foldWithVM(Operation *op, int what, uint64_t a, int64_t b,
+                  StringRef description) {
+    const zjit_mlir_vm *vm = rt.getVM();
+    if (!vm)
+      return vmNeeded(op, description);
+    zjit_mlir_const constant;
+    if (!vm->fold(what, a, b, &constant))
+      return;
+    StringRef kind = constant.kind == ZJIT_MLIR_CONST_VALUE    ? "Value"
+                     : constant.kind == ZJIT_MLIR_CONST_CINT64 ? "CInt64"
+                                                               : "CShape";
+    Ty ty(constant.type_bits, static_cast<Spec>(constant.spec_kind),
+          constant.spec_value);
+    replaceWith(op, createConst(builder, op->getLoc(), kind,
+                                static_cast<uint64_t>(constant.bits), ty));
+  }
+
   /// `fold_fixnum_bop`: replace `op` with a constant if `result` is a fixnum.
   void foldFixnum(Operation *op, std::optional<int64_t> result) {
     if (result && inFixnumRange(*result))
@@ -266,9 +285,11 @@ void Folder::visit(Operation *op) {
         llvm::cast<ValType>(
             op->getAttrOfType<TypeAttr>("return_type").getValue())
             .getTy();
+    std::optional<VALUE> recv = typeOf(load.getRecv()).rubyObject();
     if (returnType.isSubtypeOfBits(bits::CShape) && load.getOffset() >= 0 &&
-        typeOf(load.getRecv()).rubyObject())
-      vmNeeded(op, "shape of a known object");
+        recv)
+      foldWithVM(op, ZJIT_MLIR_FOLD_SHAPE, *recv, load.getOffset(),
+                 "shape of a known object");
     return;
   }
   if (auto barrier = llvm::dyn_cast<WriteBarrierOp>(op)) {
@@ -278,8 +299,9 @@ void Folder::visit(Operation *op) {
     return;
   }
   if (auto length = llvm::dyn_cast<ArrayLengthOp>(op)) {
-    if (typeOf(length.getArray()).rubyObject())
-      vmNeeded(op, "length of a known array");
+    if (std::optional<VALUE> array = typeOf(length.getArray()).rubyObject())
+      foldWithVM(op, ZJIT_MLIR_FOLD_ARRAY_LENGTH, *array, 0,
+                 "length of a known array");
     return;
   }
   if (auto unbox = llvm::dyn_cast<UnboxFixnumOp>(op)) {
@@ -336,7 +358,10 @@ void Folder::visit(Operation *op) {
       replaceWith(op, boolConst(op, true));
     else if (typeOf(equal.getLeft()).rubyObject() &&
              typeOf(equal.getRight()).rubyObject())
-      vmNeeded(op, "contents of two known strings");
+      foldWithVM(op, ZJIT_MLIR_FOLD_STRING_EQUAL,
+                 *typeOf(equal.getLeft()).rubyObject(),
+                 static_cast<int64_t>(*typeOf(equal.getRight()).rubyObject()),
+                 "contents of two known strings");
     return;
   }
   if (auto equal = llvm::dyn_cast<IsBitEqualOp>(op)) {
@@ -355,13 +380,20 @@ void Folder::visit(Operation *op) {
     Ty indexType = typeOf(op->getOperand(1));
     if (arrayType.rubyObjectKnown() &&
         indexType.isSubtypeOfBits(bits::CInt64) && indexType.cint64Value())
-      vmNeeded(op, "element of a known array");
+      foldWithVM(op,
+                 llvm::isa<ArrayArefOp>(op) ? ZJIT_MLIR_FOLD_ARRAY_AREF
+                                            : ZJIT_MLIR_FOLD_ARRAY_AREF_CHECKED,
+                 *arrayType.rubyObject(), *indexType.cint64Value(),
+                 "element of a known array");
     return;
   }
   if (auto aref = llvm::dyn_cast<HashArefOp>(op)) {
     if (typeOf(aref.getHash()).rubyObject() &&
         typeOf(aref.getKey()).rubyObject())
-      vmNeeded(op, "lookup in a known hash");
+      foldWithVM(op, ZJIT_MLIR_FOLD_HASH_AREF,
+                 *typeOf(aref.getHash()).rubyObject(),
+                 static_cast<int64_t>(*typeOf(aref.getKey()).rubyObject()),
+                 "lookup in a known hash");
     return;
   }
   if (auto adjust = llvm::dyn_cast<AdjustBoundsOp>(op)) {
