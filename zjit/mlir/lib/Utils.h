@@ -56,26 +56,22 @@ struct Edge {
 llvm::SmallVector<Edge, 2> outgoingEdges(mlir::Block *block);
 
 /// What ZJIT needs to know about a run of the passes on a function it handed
-/// over, beyond the resulting IR (see InProcess.h). ZJIT knows its values by
-/// the names given here.
+/// over, beyond the resulting IR (see InProcess.h). Values go by the id of the
+/// HIR instruction that defines them.
 struct InProcessState {
-  /// Position of each block in the input, and of each block parameter. The
-  /// passes never create blocks or parameters, so a pointer recorded here
-  /// cannot later come to mean something else.
+  /// Position of each block in the input, and instruction id of each block
+  /// parameter. The passes never create blocks or parameters, so a pointer
+  /// recorded here cannot later come to mean something else.
   llvm::DenseMap<mlir::Block *, unsigned> blocks;
-  llvm::DenseMap<mlir::Value, std::pair<unsigned, unsigned>> params;
+  llvm::DenseMap<mlir::Value, int64_t> params;
   /// Number of ops created by the passes so far. They get `id` -1, -2, ...
   unsigned numNewOps = 0;
   /// (replaced value, value that took its place), in order. ZJIT has data
   /// keyed by the replaced values, such as profiles.
-  std::vector<std::pair<std::string, std::string>> replacements;
+  std::vector<std::pair<int64_t, int64_t>> replacements;
 
-  explicit InProcessState(FuncOp func);
-
-  /// `v<N>` for the result of the input op with `id` N, `p<B>.<I>` for
-  /// parameter I of block B, `n<K>` for the result of the K-th new op.
-  std::string nameOf(mlir::Value value) const;
-  std::string nameOf(mlir::Operation *op) const;
+  int64_t idOf(mlir::Value value) const;
+  int64_t idOf(mlir::Operation *op) const;
 };
 
 /// Set while the passes run inside ZJIT.

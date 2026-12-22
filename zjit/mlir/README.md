@@ -27,10 +27,17 @@ ruby --zjit --zjit-mlir=$PWD/build/libzjit-mlir.dylib program.rb
 ```
 
 For every function it compiles, ZJIT builds HIR, specializes and inlines as
-usual, then hands the function to `zjit_mlir_optimize` (include/ZJIT/InProcess.h)
-as MLIR text. The library parses it, runs the pipeline and describes the
-result, which ZJIT imports back into its `Function` and generates code from
+usual, then rebuilds the function on the MLIR side through the C API in
+include/ZJIT/InProcess.h: `zjit_mlir_add_block` and `zjit_mlir_add_op` create
+the blocks and ops directly, without going through text. `zjit_mlir_optimize`
+runs the pipeline and describes the result as a sequence of integers, which
+ZJIT imports back into its `Function` and generates code from
 (`Function::optimize_with_mlir` in zjit/src/hir/mlir.rs).
+
+The API is the library's own, on top of MLIR's C++ builders, rather than
+`mlir-c` bound from Rust: the dialect's types and the description of the
+result need entry points of their own in any case, and this way ZJIT needs
+neither MLIR headers nor bindings to build.
 
 - Each op carries the `id` of the HIR instruction it came from. Instruction
   fields that the passes don't look at (call info, method entries, frame

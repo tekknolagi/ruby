@@ -106,34 +106,20 @@ llvm::SmallVector<Edge, 2> outgoingEdges(Block *block) {
 
 InProcessState *zjit::inProcess = nullptr;
 
-InProcessState::InProcessState(FuncOp func) {
-  unsigned blockIndex = 0;
-  for (Block &block : func.getBody()) {
-    blocks[&block] = blockIndex;
-    for (BlockArgument arg : block.getArguments())
-      params[arg] = {blockIndex, arg.getArgNumber()};
-    blockIndex++;
-  }
+int64_t InProcessState::idOf(Operation *op) const {
+  return op->getAttrOfType<IntegerAttr>("id").getInt();
 }
 
-std::string InProcessState::nameOf(Operation *op) const {
-  int64_t id = op->getAttrOfType<IntegerAttr>("id").getInt();
-  return id >= 0 ? "v" + std::to_string(id) : "n" + std::to_string(-id - 1);
-}
-
-std::string InProcessState::nameOf(Value value) const {
-  if (llvm::isa<BlockArgument>(value)) {
-    std::pair<unsigned, unsigned> param = params.lookup(value);
-    return "p" + std::to_string(param.first) + "." +
-           std::to_string(param.second);
-  }
-  return nameOf(value.getDefiningOp());
+int64_t InProcessState::idOf(Value value) const {
+  if (llvm::isa<BlockArgument>(value))
+    return params.lookup(value);
+  return idOf(value.getDefiningOp());
 }
 
 void zjit::replaceAllUses(Value from, Value to) {
   if (inProcess)
     inProcess->replacements.push_back(
-        {inProcess->nameOf(from), inProcess->nameOf(to)});
+        {inProcess->idOf(from), inProcess->idOf(to)});
   from.replaceAllUsesWith(to);
 }
 
