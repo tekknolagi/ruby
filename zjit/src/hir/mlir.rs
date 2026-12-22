@@ -350,9 +350,7 @@ impl<'a> MlirPrinter<'a> {
                 }
                 Specialization::Object(object) if !object.special_const_p() => {
                     objects.insert(object.0);
-                    let class = object.class_of();
-                    // Prism hides some literals from the GC by clearing their class
-                    if class != VALUE(0) {
+                    if let Some(class) = class_of(object) {
                         objects.insert(class.0);
                     }
                 }
@@ -373,7 +371,7 @@ impl<'a> MlirPrinter<'a> {
             let object = VALUE(addr);
             let mut fields = vec![
                 format!("addr = {}", addr as i64),
-                format!("klass = {}", object.class_of().0 as i64),
+                format!("klass = {}", class_of(object).map_or(0, |class| class.0 as i64)),
                 format!("is_class = {}", is_class(object)),
             ];
             if is_class(object) {
@@ -390,6 +388,17 @@ impl<'a> MlirPrinter<'a> {
         }).collect();
         format!("{{builtins = {{{}}}, objects = [{}]}}", builtins.join(", "), objects.join(", "))
     }
+}
+
+/// The class of a heap object, if it has one.
+fn class_of(object: VALUE) -> Option<VALUE> {
+    // Constants can be VM-internal objects such as iseqs, which use the class slot for
+    // something else
+    if object.builtin_type() == RUBY_T_IMEMO {
+        return None;
+    }
+    // Prism hides some literals from the GC by clearing their class
+    Some(object.class_of()).filter(|&class| class != VALUE(0))
 }
 
 /// The name of a class or module if it has one that can be read without allocating.
