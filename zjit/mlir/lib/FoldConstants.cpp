@@ -302,6 +302,9 @@ void Folder::visit(Operation *op) {
     if (!payload.empty())
       attrs.push_back(
           builder.getNamedAttr("payload", builder.getStringAttr(payload)));
+    // In process, the caller still has the guard and takes the reason from it
+    if (Attribute id = op->getAttr("id"))
+      attrs.push_back(builder.getNamedAttr("from", id));
     createOp(builder, op->getLoc(), SideExitOp::getOperationName(),
              {op->getOperand(2)}, {}, attrs);
     truncateFrom(op);

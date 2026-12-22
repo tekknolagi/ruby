@@ -43,8 +43,7 @@ mlir_tablegen(ZJITOpInterfaces.h.inc -gen-op-interface-decls)
 mlir_tablegen(ZJITOpInterfaces.cpp.inc -gen-op-interface-defs)
 add_public_tablegen_target(ZJITIncGen)
 
-add_llvm_executable(zjit-opt
-  tools/zjit-opt.cpp
+set(ZJIT_MLIR_SOURCES
   lib/Lattice.cpp
   lib/Runtime.cpp
   lib/ZJITDialect.cpp
@@ -52,6 +51,14 @@ add_llvm_executable(zjit-opt
   lib/InferTypes.cpp
   lib/Passes.cpp
   lib/FoldConstants.cpp)
+
+add_llvm_executable(zjit-opt tools/zjit-opt.cpp ${ZJIT_MLIR_SOURCES})
 add_dependencies(zjit-opt ZJITIncGen ZJITLatticeGen)
 llvm_update_compile_flags(zjit-opt)
 target_link_libraries(zjit-opt PRIVATE MLIR LLVM)
+
+# The same passes as a shared library that ZJIT loads with --zjit-mlir.
+add_library(zjit-mlir SHARED lib/InProcess.cpp ${ZJIT_MLIR_SOURCES})
+add_dependencies(zjit-mlir ZJITIncGen ZJITLatticeGen)
+llvm_update_compile_flags(zjit-mlir)
+target_link_libraries(zjit-mlir PRIVATE MLIR LLVM)
