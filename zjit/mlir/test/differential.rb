@@ -6,6 +6,8 @@
 # NAME.out.mlir after them. This script runs `zjit-opt --zjit-pipeline` on
 # every .in.mlir and compares the result with the .out.mlir, after printing
 # both through zjit-opt so that value and block names are numbered alike.
+# The snapshot of VM facts on the module is not compared: it lists the objects
+# that the types in a dump mention, which the passes change.
 #
 # Usage: differential.rb [-v] path/to/zjit-opt DIR
 #
@@ -22,6 +24,9 @@ verbose = ARGV.delete("-v")
 zjit_opt, dir = ARGV
 abort "usage: differential.rb [-v] path/to/zjit-opt DIR" unless zjit_opt && dir
 
+# The printed module without its `zjit.runtime` attribute.
+def functions(mlir) = mlir.sub(/\Amodule attributes .*\n/, "module {\n")
+
 counts = Hash.new(0)
 Dir[File.join(dir, "*.in.mlir")].sort.each do |input|
   expected_path = input.sub(/\.in\.mlir\z/, ".out.mlir")
@@ -34,7 +39,7 @@ Dir[File.join(dir, "*.in.mlir")].sort.each do |input|
       expected, err, status = Open3.capture3(zjit_opt, expected_path)
       if !status.success?
         "ERROR"
-      elsif actual == expected
+      elsif (actual = functions(actual)) == (expected = functions(expected))
         "match"
       else
         "MISMATCH"
