@@ -8675,17 +8675,25 @@ impl Function {
             if let Some(dump) = &mlir_dump {
                 dump.write(self, iteration, "in", has_ever_inlined);
             }
-            run_pass!(remove_trivial_block_params);
-            run_pass!(optimize_load_store);
-            run_pass!(canonicalize);
-            run_pass!(fold_constants);
-            run_pass!(clean_cfg);
-            run_pass!(remove_redundant_patch_points);
-            run_pass!(remove_duplicate_check_interrupts);
-            if has_ever_inlined {
-                run_pass!(eliminate_empty_inline_frames);
+            let ran_in_mlir = crate::stats::trace_compile_phase("mlir", || self.optimize_with_mlir(has_ever_inlined));
+            if ran_in_mlir {
+                #[cfg(debug_assertions)] crate::stats::trace_compile_phase("validate", || self.assert_validates());
+                if should_dump {
+                    passes.push(self.to_iongraph_pass("mlir"));
+                }
+            } else {
+                run_pass!(remove_trivial_block_params);
+                run_pass!(optimize_load_store);
+                run_pass!(canonicalize);
+                run_pass!(fold_constants);
+                run_pass!(clean_cfg);
+                run_pass!(remove_redundant_patch_points);
+                run_pass!(remove_duplicate_check_interrupts);
+                if has_ever_inlined {
+                    run_pass!(eliminate_empty_inline_frames);
+                }
+                run_pass!(eliminate_dead_code);
             }
-            run_pass!(eliminate_dead_code);
             if let Some(dump) = &mlir_dump {
                 dump.write(self, iteration, "out", has_ever_inlined);
             }

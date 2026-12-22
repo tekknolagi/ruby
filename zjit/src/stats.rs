@@ -156,6 +156,10 @@ make_counters! {
     default {
         compiled_iseq_count,
         failed_iseq_count,
+        // Runs of the optimization pipeline done by libzjit-mlir (--zjit-mlir), and runs it
+        // turned down, which the Rust passes did instead
+        mlir_pipeline_count,
+        mlir_fallback_count,
         jit_frame_heap_bytes,
         jit_frame_stack_map_bytes,
         skipped_native_stack_full,
