@@ -1,8 +1,12 @@
 # ZJIT HIR as an MLIR dialect
 
 An experiment: ZJIT's high-level IR expressed as an out-of-tree MLIR dialect
-(`zjit`), with the VM-independent optimization passes from `Function::optimize`
-ported to C++ on top of it. `zjit-opt` is an `mlir-opt`-style driver.
+(`zjit`), with the optimization passes from `Function::optimize` that don't
+need profiles ported to C++ on top of it. They come in two forms:
+
+- `libzjit-mlir`, a shared library that ZJIT loads to run those passes in
+  place of its own while compiling (`--zjit-mlir`);
+- `zjit-opt`, an `mlir-opt`-style driver for working on the passes offline.
 
 ## Build
 
@@ -13,8 +17,39 @@ type lattice from `zjit/src/hir_type/gen_hir_type.rb`'s output.
 cmake -G Ninja -S . -B build \
   -DMLIR_DIR=/opt/homebrew/opt/llvm/lib/cmake/mlir \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLLVM_ENABLE_ASSERTIONS=ON
-ninja -C build        # produces build/zjit-opt
+ninja -C build        # produces build/zjit-opt and build/libzjit-mlir.dylib
 ```
+
+## Using it as the JIT
+
+```bash
+ruby --zjit --zjit-mlir=$PWD/build/libzjit-mlir.dylib program.rb
+```
+
+For every function it compiles, ZJIT builds HIR, specializes and inlines as
+usual, then hands the function to `zjit_mlir_optimize` (include/ZJIT/InProcess.h)
+as MLIR text. The library parses it, runs the pipeline and describes the
+result, which ZJIT imports back into its `Function` and generates code from
+(`Function::optimize_with_mlir` in zjit/src/hir/mlir.rs).
+
+- Each op carries the `id` of the HIR instruction it came from. Instruction
+  fields that the passes don't look at (call info, method entries, frame
+  state) never leave ZJIT: the importer picks the original instruction up
+  again by id and only rewires its operands. Ops that the passes create are
+  few in kind (constants, jumps, a side exit, a shift) and are rebuilt from
+  their description.
+- The library asks the VM about Ruby objects through callbacks: their class,
+  how two classes are related, and the constant folds that look inside a
+  frozen object.
+- The library reports each value it replaced with another one, which ZJIT
+  records in its union-find. Profiles are keyed by instruction, so without
+  this the next round of `type_specialize` (after inlining) loses them.
+- If the library turns a function down, ZJIT runs its own passes on it.
+  `RubyVM::ZJIT.stats` counts both outcomes as `mlir_pipeline_count` and
+  `mlir_fallback_count`.
+
+`make zjit-test` runs ZJIT's unit tests through the library when `ZJIT_MLIR`
+is set to its path.
 
 ## Getting IR
 
@@ -50,10 +85,11 @@ Each pass is also available on its own (`zjit-opt --help`, flags starting with
 
 - `type_specialize`, `inline_methods` and `convert_no_profile_sends`, which
   read profiles, method tables and iseqs.
-- Constant folds that inspect a live Ruby object (length or element of a
-  frozen array, hash lookup, comparing two known strings, shape of a known
-  object). `--zjit-fold-constants` fails with "needs the live VM" when it
-  reaches one.
+- In `zjit-opt` only: constant folds that inspect a live Ruby object (length
+  or element of a frozen array, hash lookup, comparing two known strings,
+  shape of a known object). `--zjit-fold-constants` fails with "needs the
+  live VM" when it reaches one. Inside ZJIT these are done through the VM
+  callbacks.
 - The counter that `--zjit-stats` leaves behind for an eliminated inline frame.
 
 ## Tests
