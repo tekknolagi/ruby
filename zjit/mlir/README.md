@@ -70,20 +70,27 @@ the shape of the assembler that zjit/src/codegen.rs was written against).
 The library translates it to LLVM IR, optimizes it, and compiles it in memory
 for the address that ZJIT is going to put it at. ZJIT finds the library at
 `--zjit-mlir`, or `ZJIT_MLIR`, or where the build above leaves it.
-`ZJIT_LLVM_OPT` sets the optimization level (0 to 3, 2 by default).
+`ZJIT_LLVM_OPT` sets the optimization level (0 to 3, 2 by default), and
+`ZJIT_LLVM_PASSES` the LLVM IR passes that run before instruction selection
+(`early-cse,instcombine` by default, empty for none).
 
 - A compiled function is `i64 fn(ec, cfp, sp, selector, args...)`. `selector`
   picks the entry: 0 for the interpreter's, `n + 1` for the JIT-to-JIT entry
   that has `n` optional parameters filled in. A JIT-to-JIT call reads the
   address to call out of its `IseqCall`, and asks `function_stub_hit` to
   compile the callee when there's none.
+- Compiled functions use LLVM's `preserve_none` calling convention, so they
+  save no registers for their callers. The interpreter calls them through
+  `zjit_enter`, which saves what C expects to survive a call.
 - A side exit is an `llvm.experimental.patchpoint` that calls
   `zjit_exit_thunk`. The handler behind it looks the call up by its return
   address, copies the values that the interpreter needs from where LLVM's
   stack map says they are into the function's frame, materializes the frames,
   and continues at the function's block that returns `Qundef`.
 - An invariant `PatchPoint` is a patchpoint with no target, which is room for
-  that same call. Invalidation writes the call.
+  one instruction. Invalidation writes a call there to a trampoline at the
+  end of the function, which jumps to `zjit_exit_thunk`. Patch points that
+  follow each other with no call in between and the same exit share one.
 - A call that can raise or allocate has its `JITFrame` stack map point at
   slots in the function's frame, which the values it needs are stored in
   when they're defined.
