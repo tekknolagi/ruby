@@ -1,4 +1,4 @@
-use crate::backend::lir::{self, Assembler, EC, Opnd, Target, asm_comment};
+use crate::backend::{self, Assembler, BranchEdge, EC, Opnd, Target, asm_comment};
 use crate::cruby::{
     RB_GC_ZJIT_FASTPATH_DEFAULT, RB_GC_ZJIT_FASTPATH_MMTK,
     RUBY_OFFSET_EC_THREAD_PTR, RUBY_OFFSET_RBASIC_FLAGS, RUBY_OFFSET_RBASIC_KLASS,
@@ -57,8 +57,8 @@ pub(super) fn gc_fastpath_new_obj(
     flags: u64,
     klass: VALUE,
     init: impl Fn(&mut Assembler, Opnd),
-    slow_path: impl Fn(&mut Assembler) -> lir::Opnd,
-) -> lir::Opnd {
+    slow_path: impl Fn(&mut Assembler) -> Opnd,
+) -> Opnd {
     let flags = unsafe { rb_zjit_new_obj_shape(VALUE(flags as usize), alloc_size) }.as_u64();
 
     let Some(fastpath) = prepare_new_obj_fastpath(alloc_size, flags, klass) else {
@@ -82,23 +82,18 @@ pub(super) fn gc_fastpath_new_obj(
     let result_block = asm.new_block(hir_block_id, false, rpo_idx);
     let miss_block = asm.new_block(hir_block_id, false, rpo_idx);
 
-    let result_edge = |v: Opnd| Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![v] }));
+    let result_edge = |v: Opnd| Target::Block(Box::new(BranchEdge { target: result_block, args: vec![v] }));
 
     let obj = emit_new_obj_fastpath(jit, asm, &fastpath, init, miss_block)
         .expect("validated GC fastpath must return an object");
     asm.jmp(result_edge(obj));
 
     asm.set_current_block(miss_block);
-    let label = jit.get_label(asm, miss_block, hir_block_id);
-    asm.write_label(label);
     let obj = slow_path(asm);
     asm.jmp(result_edge(obj));
 
     asm.set_current_block(result_block);
-    let label = jit.get_label(asm, result_block, hir_block_id);
-    asm.write_label(label);
     let param = asm.new_block_param(VALUE_BITS);
-    asm.current_block().add_parameter(param);
     param
 }
 
@@ -139,9 +134,9 @@ fn emit_new_obj_fastpath(
     asm: &mut Assembler,
     prepared: &PreparedNewObjFastpath,
     init: impl Fn(&mut Assembler, Opnd),
-    miss_block: lir::BlockId,
+    miss_block: backend::BlockId,
 ) -> Option<Opnd> {
-    let miss = Target::Block(Box::new(lir::BranchEdge {
+    let miss = Target::Block(Box::new(BranchEdge {
         target: miss_block,
         args: vec![],
     }));
@@ -182,7 +177,7 @@ fn emit_default_new_obj_fastpath(
 
     let new_cursor = asm.add(cursor, Opnd::UImm(slot_size));
     asm.cmp(cursor_end, new_cursor);
-    asm.jl(jit, miss.clone());
+    asm.jl(miss.clone());
 
     asm.store(Opnd::mem(64, gc_cache, cursor_offset), new_cursor);
     let total_allocated = asm.load(Opnd::mem(64, gc_cache, total_allocated_objects_offset));
@@ -246,7 +241,7 @@ fn emit_mmtk_new_obj_fastpath(
     let objspace_const = Opnd::const_ptr(fastpath.objspace);
     let gc_stress = asm.ccall(gc_stress_p_func, vec![objspace_const]);
     asm.test(gc_stress, gc_stress);
-    asm.jnz(jit, miss.clone());
+    asm.jnz(miss.clone());
 
     let objspace = asm.load(objspace_const);
     let thread = asm.load(Opnd::mem(64, EC, RUBY_OFFSET_EC_THREAD_PTR));
@@ -260,7 +255,7 @@ fn emit_mmtk_new_obj_fastpath(
         ractor_cache_bump_pointer_offset,
     ));
     asm.test(bump_pointer, bump_pointer);
-    asm.jz(jit, miss.clone());
+    asm.jz(miss.clone());
 
     let obj_free_count = asm.load(Opnd::mem(
         64,
@@ -268,7 +263,7 @@ fn emit_mmtk_new_obj_fastpath(
         ractor_cache_obj_free_parallel_count_offset,
     ));
     asm.cmp(obj_free_count, Opnd::UImm(obj_free_buf_capacity_minus_one));
-    asm.jge(jit, miss.clone());
+    asm.jge(miss.clone());
 
     let cursor = asm.load(Opnd::mem(
         64,
@@ -285,7 +280,7 @@ fn emit_mmtk_new_obj_fastpath(
         bump_pointer_limit_offset,
     ));
     asm.cmp(limit, new_cursor);
-    asm.jl(jit, miss.clone());
+    asm.jl(miss.clone());
 
     asm.store(
         Opnd::mem(

@@ -285,7 +285,7 @@ impl JITFrame {
 }
 
 /// A [JITFrame] that is not allocated yet, so no stable address usable for baking into generated
-/// code. Used at compile-time by [crate::backend::lir::SideExitStackMap].
+/// code. Used at compile-time by [crate::backend::SideExitStackMap].
 #[derive(Clone, Copy, Debug)]
 pub struct PendingJITFrame(JITFrame);
 

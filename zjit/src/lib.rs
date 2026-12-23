@@ -26,10 +26,7 @@ mod codegen;
 mod stats;
 mod cast;
 mod virtualmem;
-mod asm;
 mod backend;
-#[cfg(any(test, feature = "disasm"))]
-mod disasm;
 mod options;
 mod perf;
 mod profile;

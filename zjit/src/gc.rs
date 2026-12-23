@@ -136,18 +136,10 @@ fn iseq_mark(payload: &IseqPayload) {
         unsafe { rb_gc_mark_movable(object); }
     });
 
-    // Mark objects baked in JIT code
-    let cb = ZJITState::get_code_block();
+    // Mark objects that JIT code loads out of the oopmap
     for version in payload.versions.iter() {
-        for &offset in unsafe { version.as_ref() }.gc_offsets.iter() {
-            let value_ptr: *const u8 = offset.raw_ptr(cb);
-            // Creating an unaligned pointer is well defined unlike in C.
-            let value_ptr = value_ptr as *const VALUE;
-
-            unsafe {
-                let object = value_ptr.read_unaligned();
-                rb_gc_mark_movable(object);
-            }
+        for &oop in unsafe { version.as_ref() }.oops.iter() {
+            unsafe { rb_gc_mark_movable(*oop); }
         }
     }
 }
@@ -189,56 +181,25 @@ fn iseq_version_update_references(mut version: IseqVersionRef) {
         }
     }
 
-    // Move objects baked in JIT code.
-    // The code region is already writable because rb_zjit_mark_all_writable() was called
-    // before the GC update_references phase. We write directly to avoid per-page mprotect calls.
-    let cb = ZJITState::get_code_block();
-    for &offset in unsafe { version.as_ref() }.gc_offsets.iter() {
-        let value_ptr: *const u8 = offset.raw_ptr(cb);
-        // Creating an unaligned pointer is well defined unlike in C.
-        let value_ptr = value_ptr as *const VALUE;
-
-        let object = unsafe { value_ptr.read_unaligned() };
+    // Move objects that JIT code loads out of the oopmap
+    for &oop in unsafe { version.as_ref() }.oops.iter() {
+        let object = unsafe { *oop };
         let new_addr = unsafe { rb_gc_location(object) };
 
         // Only write when the VALUE moves, to be copy-on-write friendly.
         if new_addr != object {
-            let value_ptr = value_ptr as *mut VALUE;
-            unsafe { value_ptr.write_unaligned(new_addr) };
+            unsafe { *oop = new_addr };
         }
     }
 }
 
-/// Append a set of gc_offsets to the iseq's payload
-pub fn append_gc_offsets(iseq: IseqPtr, mut version: IseqVersionRef, offsets: &Vec<CodePtr>) {
-    unsafe { version.as_mut() }.gc_offsets.extend(offsets);
-
+/// Have the ISEQ keep the objects in the oopmap slots that its code loads from alive
+pub fn append_oops(iseq: IseqPtr, mut version: IseqVersionRef, oops: Vec<*mut VALUE>) {
     // Call writebarrier on each newly added value
-    let cb = ZJITState::get_code_block();
-    for &offset in offsets.iter() {
-        let value_ptr: *const u8 = offset.raw_ptr(cb);
-        let value_ptr = value_ptr as *const VALUE;
-        unsafe {
-            let object = value_ptr.read_unaligned();
-            VALUE::from(iseq).write_barrier(object);
-        }
+    for &oop in oops.iter() {
+        unsafe { VALUE::from(iseq).write_barrier(*oop); }
     }
-}
-
-/// Remove GC offsets that overlap with a given removed_range.
-/// We do this when invalidation rewrites some code with a jump instruction
-/// and GC offsets are corrupted by the rewrite, assuming no on-stack code
-/// will step into the instruction with the GC offsets after invalidation.
-pub fn remove_gc_offsets(mut version: IseqVersionRef, removed_range: &Range<CodePtr>) {
-    unsafe { version.as_mut() }.gc_offsets.retain(|&gc_offset| {
-        let offset_range = gc_offset..(gc_offset.add_bytes(SIZEOF_VALUE));
-        !ranges_overlap(&offset_range, removed_range)
-    });
-}
-
-/// Return true if given `Range<CodePtr>` ranges overlap with each other
-fn ranges_overlap<T>(left: &Range<T>, right: &Range<T>) -> bool where T: PartialOrd {
-    left.start < right.end && right.start < left.end
+    unsafe { version.as_mut() }.oops.extend(oops);
 }
 
 /// GC callback for making all JIT code writable before updating references in bulk.

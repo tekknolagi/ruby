@@ -368,7 +368,7 @@ make_counters! {
     compile_error_iseq_stack_too_large,
     compile_error_native_stack_too_large,
     compile_error_out_of_memory,
-    compile_error_label_linking_failure,
+    compile_error_codegen_failure,
     compile_error_jit_to_jit_optional,
     compile_error_register_spill_on_ccall,
     compile_error_register_spill_on_alloc,
@@ -547,7 +547,7 @@ pub enum CompileError {
     /// When a ZJIT function is too large, the branches may have
     /// offsets that don't fit in one instruction. We error in
     /// error that case.
-    LabelLinkingFailure,
+    CodegenFailure,
 }
 
 /// Return a raw pointer to the exit counter for a given CompileError
@@ -561,7 +561,7 @@ pub fn exit_counter_for_compile_error(compile_error: &CompileError) -> Counter {
         IseqStackTooLarge       => compile_error_iseq_stack_too_large,
         NativeStackTooLarge     => compile_error_native_stack_too_large,
         OutOfMemory             => compile_error_out_of_memory,
-        LabelLinkingFailure     => compile_error_label_linking_failure,
+        CodegenFailure     => compile_error_codegen_failure,
         ParseError(parse_error) => match parse_error {
             StackUnderflow(_)       => compile_error_parse_stack_underflow,
             MalformedIseq(_)        => compile_error_parse_malformed_iseq,

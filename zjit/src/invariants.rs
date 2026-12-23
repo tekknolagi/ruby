@@ -2,7 +2,7 @@
 
 use std::{collections::{HashMap, HashSet}, ffi::c_void, mem, ptr::NonNull};
 
-use crate::{backend::lir::{Assembler, asm_comment}, cruby::{ID, IseqPtr, RedefinitionFlag, VALUE, iseq_name, rb_callable_method_entry_t, rb_gc_location, rb_jit_class_set_singleton_class_tracked, ruby_basic_operators, src_loc, with_vm_lock, with_vm_lock_lazy_barrier}, hir::Invariant, options::debug, state::{ZJITState, zjit_enabled_p, trace_invalidation}, virtualmem::CodePtr};
+use crate::{backend, cruby::{ID, IseqPtr, RedefinitionFlag, VALUE, iseq_name, rb_callable_method_entry_t, rb_gc_location, rb_jit_class_set_singleton_class_tracked, ruby_basic_operators, src_loc, with_vm_lock, with_vm_lock_lazy_barrier}, hir::Invariant, options::debug, state::{ZJITState, zjit_enabled_p, trace_invalidation}, virtualmem::CodePtr};
 use crate::payload::{IseqVersionRef, get_or_create_iseq_payload};
 use crate::codegen::invalidate_iseq_version;
 use crate::cruby::{rb_iseq_reset_jit_func, rb_jit_iseq_ep_escape_recorded_p, rb_jit_iseq_mark_ep_escape_recorded};
@@ -11,30 +11,21 @@ use crate::stats::{Counter, incr_counter, incr_counter_by, with_time_stat};
 use crate::stats::Counter::invalidation_time_ns;
 use crate::cast::IntoU64;
 use crate::cruby::{Qfalse, rb_cref_t, rb_gc_handle_weak_references_alive_p, rb_get_iseq_body_local_iseq, rb_zjit_cref_may_search_class_p};
-use crate::gc::remove_gc_offsets;
 
-/// Write a jump to the side exit at each patch point taken by the caller
-/// for the assumption being invalidated.
+/// Write a call to the exit handler at each patch point taken by the caller
+/// for the assumption being invalidated. The handler knows from the address
+/// of the call which side exit to take.
 ///
 /// Entries for other assumptions stay in place. Sharing can make those
 /// entries redundant once their address has been patched. This is a known
 /// metadata leak: removing them would require scanning the invariant tables
 /// because they are keyed by assumption, not by patch address. If another
-/// assumption is invalidated later, rewriting the jump is idempotent: shared
-/// patch points have the same address and side exit.
+/// assumption is invalidated later, rewriting the call is idempotent.
 macro_rules! compile_patch_points {
     ($cb:expr, $patch_points:expr, $cause:ident, $($comment_args:tt)*) => {
         trace_invalidation(|| format!($($comment_args)*), || with_time_stat(invalidation_time_ns, || {
             for patch_point in $patch_points {
-                let written_range = $cb.with_write_ptr(patch_point.patch_point_ptr, |cb| {
-                    let mut asm = Assembler::new();
-                    asm.new_block_without_id("invalidation");
-                    asm_comment!(asm, $($comment_args)*);
-                    asm.jmp(patch_point.side_exit_ptr.into());
-                    asm.compile(cb).expect("can write existing code");
-                });
-                // Stop marking GC offsets corrupted by the jump instruction
-                remove_gc_offsets(patch_point.version, &written_range);
+                backend::write_patch_point_call($cb, patch_point.patch_point_ptr);
 
                 let mut version = patch_point.version;
                 let iseq = unsafe { version.as_ref() }.iseq;
@@ -68,23 +59,20 @@ macro_rules! invalidation_counter {
     ($_:ident) => { None };
 }
 
-/// When a PatchPoint is invalidated, it generates a jump instruction from `from` to `to`.
+/// When a PatchPoint is invalidated, the room that the code left at it gets a call to the exit handler.
 #[derive(Debug, Eq, Hash, PartialEq)]
 struct PatchPoint {
     /// Code pointer to be invalidated
     patch_point_ptr: CodePtr,
-    /// Code pointer to a side exit
-    side_exit_ptr: CodePtr,
     /// ISEQ version to be invalidated
     version: IseqVersionRef,
 }
 
 impl PatchPoint {
     /// PatchPointer constructor
-    fn new(patch_point_ptr: CodePtr, side_exit_ptr: CodePtr, version: IseqVersionRef) -> PatchPoint {
+    fn new(patch_point_ptr: CodePtr, version: IseqVersionRef) -> PatchPoint {
         Self {
             patch_point_ptr,
-            side_exit_ptr,
             version,
         }
     }
@@ -338,16 +326,14 @@ pub extern "C" fn rb_zjit_invalidate_no_ep_escape(iseq: IseqPtr) {
                     unsafe { version.as_mut() }.status = IseqStatus::Invalidated;
                     unsafe { rb_iseq_reset_jit_func(owner_iseq) };
 
-                    // Re-stub incoming JIT-to-JIT calls. Resetting jit_func is not
-                    // enough: SendDirect callers jump straight into the invalidated
+                    // Unlink incoming JIT-to-JIT calls. Resetting jit_func is not
+                    // enough: SendDirect callers call straight into the invalidated
                     // code, whose NoEPEscape patch points now side-exit with
                     // without_locals() frame states. A frame entered through a
                     // JIT-to-JIT call does not write locals to the stack, so resuming
                     // the interpreter through such an exit would read garbage locals.
                     for incoming in unsafe { version.as_ref() }.incoming.iter() {
-                        if let Err(err) = crate::codegen::gen_iseq_call(cb, incoming) {
-                            debug!("{err:?}: gen_iseq_call failed during EP escape invalidation: {}", iseq_name(owner_iseq));
-                        }
+                        incoming.unlink();
                     }
                 }
             }
@@ -361,13 +347,11 @@ pub extern "C" fn rb_zjit_invalidate_no_ep_escape(iseq: IseqPtr) {
 pub fn track_no_ep_escape_assumption(
     iseq: IseqPtr,
     patch_point_ptr: CodePtr,
-    side_exit_ptr: CodePtr,
     version: IseqVersionRef,
 ) {
     let invariants = ZJITState::get_invariants();
     invariants.no_ep_escape_iseq_patch_points.entry(iseq).or_default().insert(PatchPoint::new(
         patch_point_ptr,
-        side_exit_ptr,
         version,
     ));
 }
@@ -382,13 +366,11 @@ pub fn track_bop_assumption(
     klass: RedefinitionFlag,
     bop: ruby_basic_operators,
     patch_point_ptr: CodePtr,
-    side_exit_ptr: CodePtr,
     version: IseqVersionRef,
 ) {
     let invariants = ZJITState::get_invariants();
     invariants.bop_patch_points.entry((klass, bop)).or_default().insert(PatchPoint::new(
         patch_point_ptr,
-        side_exit_ptr,
         version,
     ));
 }
@@ -397,13 +379,11 @@ pub fn track_bop_assumption(
 pub fn track_cme_assumption(
     cme: *const rb_callable_method_entry_t,
     patch_point_ptr: CodePtr,
-    side_exit_ptr: CodePtr,
     version: IseqVersionRef,
 ) {
     let invariants = ZJITState::get_invariants();
     invariants.cme_patch_points.entry(cme).or_default().insert(PatchPoint::new(
         patch_point_ptr,
-        side_exit_ptr,
         version,
     ));
 }
@@ -413,7 +393,6 @@ pub fn track_stable_constant_names_assumption(
     const_path: rb_const_path_t,
     cref: Option<NonNull<rb_cref_t>>,
     patch_point_ptr: CodePtr,
-    side_exit_ptr: CodePtr,
     version: IseqVersionRef,
 ) {
     let invariants = ZJITState::get_invariants();
@@ -429,7 +408,7 @@ pub fn track_stable_constant_names_assumption(
             ZJITState::get_weak_references().write_barrier(cref.into());
         }
         invariants.constant_state_patch_points.entry(id).or_default().insert(ConstantPatchPoint {
-            patch_point: PatchPoint::new(patch_point_ptr, side_exit_ptr, version),
+            patch_point: PatchPoint::new(patch_point_ptr, version),
             cref,
             kept: false,
         });
@@ -440,7 +419,6 @@ pub fn track_stable_constant_names_assumption(
 pub fn track_no_singleton_class_assumption(
     klass: VALUE,
     patch_point_ptr: CodePtr,
-    side_exit_ptr: CodePtr,
     version: IseqVersionRef,
 ) {
     let invariants = ZJITState::get_invariants();
@@ -448,7 +426,6 @@ pub fn track_no_singleton_class_assumption(
     unsafe { rb_jit_class_set_singleton_class_tracked(klass, true) };
     invariants.no_singleton_class_patch_points.entry(klass).or_default().insert(PatchPoint::new(
         patch_point_ptr,
-        side_exit_ptr,
         version,
     ));
 }
@@ -587,13 +564,11 @@ pub extern "C" fn rb_zjit_iseq_cref_rebound(iseq: IseqPtr) {
 /// Track the JIT code that assumes that the interpreter is running with only one ractor
 pub fn track_single_ractor_assumption(
     patch_point_ptr: CodePtr,
-    side_exit_ptr: CodePtr,
     version: IseqVersionRef,
 ) {
     let invariants = ZJITState::get_invariants();
     invariants.single_ractor_patch_points.insert(PatchPoint::new(
         patch_point_ptr,
-        side_exit_ptr,
         version,
     ));
 }
@@ -621,13 +596,11 @@ pub extern "C" fn rb_zjit_invalidate_single_ractor() {
 
 pub fn track_no_trace_point_assumption(
     patch_point_ptr: CodePtr,
-    side_exit_ptr: CodePtr,
     version: IseqVersionRef,
 ) {
     let invariants = ZJITState::get_invariants();
     invariants.no_trace_point_patch_points.insert(PatchPoint::new(
         patch_point_ptr,
-        side_exit_ptr,
         version,
     ));
 }
@@ -666,13 +639,11 @@ pub extern "C" fn rb_zjit_tracing_invalidate_all() {
 /// Track the JIT code that assumes no NEWOBJ internal event hook is active
 pub fn track_no_newobj_hook_assumption(
     patch_point_ptr: CodePtr,
-    side_exit_ptr: CodePtr,
     version: IseqVersionRef,
 ) {
     let invariants = ZJITState::get_invariants();
     invariants.no_newobj_hook_patch_points.insert(PatchPoint::new(
         patch_point_ptr,
-        side_exit_ptr,
         version,
     ));
 }
@@ -702,13 +673,11 @@ pub extern "C" fn rb_zjit_invalidate_newobj_hook() {
 /// Track the JIT code that assumes only the root box is active
 pub fn track_root_box_assumption(
     patch_point_ptr: CodePtr,
-    side_exit_ptr: CodePtr,
     version: IseqVersionRef,
 ) {
     let invariants = ZJITState::get_invariants();
     invariants.root_box_patch_points.insert(PatchPoint::new(
         patch_point_ptr,
-        side_exit_ptr,
         version,
     ));
 }
