@@ -276,6 +276,66 @@ pub const EXIT_LIVE_SP: usize = 2;
 pub const EXIT_LIVE_BASE: usize = 3;
 pub const EXIT_FIXED_LIVES: usize = 4;
 
+/// Where the handler finds a value that it puts in a native stack slot. A function has
+/// about one of these per exit and value that the interpreter needs, so it's one word:
+/// a kind in the low byte, a register in the next two, and an offset or an index into
+/// [ExitSite::wide] in the high half.
+#[derive(Clone, Copy, Debug)]
+pub struct Source(u64);
+
+/// A value that the handler puts in a native stack slot, that isn't in a register or in memory
+#[derive(Clone, Copy, Debug)]
+pub enum WideSource {
+    Constant(u64),
+    /// The object in this slot of the oopmap
+    Oop(*const VALUE),
+}
+
+impl Source {
+    const REGISTER: u64 = 0;
+    const DIRECT: u64 = 1;
+    const INDIRECT: u64 = 2;
+    const WIDE: u64 = 3;
+
+    fn new(kind: u64, reg: u16, payload: u32) -> Source {
+        Source(kind | (reg as u64) << 8 | (payload as u64) << 32)
+    }
+
+    /// Pack the captures of an exit, given where the values that its call keeps alive are
+    pub fn pack(captures: &[Capture], locations: &[Location]) -> (Box<[Source]>, Box<[WideSource]>) {
+        let mut wide = vec![];
+        let mut push_wide = |source: WideSource| {
+            wide.push(source);
+            Source::new(Source::WIDE, 0, wide.len() as u32 - 1)
+        };
+        let sources = captures.iter().map(|capture| match *capture {
+            Capture::Live(index) => match locations[EXIT_FIXED_LIVES + index] {
+                Location::Register(reg) => Source::new(Source::REGISTER, reg, 0),
+                Location::Direct(reg, offset) => Source::new(Source::DIRECT, reg, offset as u32),
+                Location::Indirect(reg, offset) => Source::new(Source::INDIRECT, reg, offset as u32),
+                Location::Constant(value) => push_wide(WideSource::Constant(value)),
+            },
+            Capture::Oop(oop) => push_wide(WideSource::Oop(oop)),
+        }).collect();
+        (sources, wide.into_boxed_slice())
+    }
+
+    unsafe fn read(self, regs: *const u64, wide: &[WideSource]) -> u64 {
+        let reg = (self.0 >> 8) as u16;
+        let payload = (self.0 >> 32) as u32;
+        let location = match self.0 & 0xff {
+            Source::REGISTER => Location::Register(reg),
+            Source::DIRECT => Location::Direct(reg, payload as i32),
+            Source::INDIRECT => Location::Indirect(reg, payload as i32),
+            _ => return match wide[payload as usize] {
+                WideSource::Constant(value) => value,
+                WideSource::Oop(oop) => unsafe { (*oop).as_u64() },
+            },
+        };
+        unsafe { location.read(regs) }
+    }
+}
+
 /// What [zjit_exit_handler] needs to know about one exit
 pub struct ExitSite {
     pub reason: SideExitReason,
@@ -285,16 +345,20 @@ pub struct ExitSite {
     pub vm_stack_size: usize,
     /// The inlining depth of the frame that exits
     pub frame_depth: usize,
-    /// What to put in which slot of the frame area, for the JITFrame's stack map to refer to
-    pub captures: Vec<(Capture, i32)>,
+    /// The slot of the frame area that the first of `sources` goes in. The rest follow it.
+    pub capture_base: i32,
+    /// What to put in the frame area, for the JITFrame's stack map to refer to
+    pub sources: Box<[Source]>,
+    /// The sources that don't fit in a [Source]
+    pub wide: Box<[WideSource]>,
     /// The JITFrame that describes the frame that exits
     pub jit_frame: *const JITFrame,
     /// The reason, if the exit is to be recorded for `--zjit-trace-exits`
     pub trace_reason: Option<CString>,
     /// The oopmap slot of the ISEQ to recompile, if the exit asks for that
     pub recompile: Option<*const VALUE>,
-    /// Where the values that the call keeps alive are: the fixed ones, then those of `captures`
-    pub locations: Vec<Location>,
+    /// Where the values that every exit keeps alive are
+    pub fixed: [Location; EXIT_FIXED_LIVES],
     /// Where in the function to continue, to return Qundef from it
     pub resume: usize,
 }
@@ -329,7 +393,7 @@ extern "C" fn zjit_exit_handler(regs: *mut u64) -> usize {
     };
 
     unsafe {
-        let live = |index: usize| site.locations[index].read(regs);
+        let live = |index: usize| site.fixed[index].read(regs);
         let ec = live(EXIT_LIVE_EC) as EcPtr;
         let cfp = live(EXIT_LIVE_CFP) as CfpPtr;
         let sp = live(EXIT_LIVE_SP) as *mut VALUE;
@@ -346,12 +410,8 @@ extern "C" fn zjit_exit_handler(regs: *mut u64) -> usize {
         (*cfp).sp = sp.add(site.vm_stack_size);
 
         // Put what the stack map of the JITFrame refers to where it says it is
-        for &(capture, slot) in site.captures.iter() {
-            let value = match capture {
-                Capture::Live(index) => live(EXIT_FIXED_LIVES + index),
-                Capture::Oop(oop) => (*oop).as_u64(),
-            };
-            *base.sub(slot as usize) = value;
+        for (index, source) in site.sources.iter().enumerate() {
+            *base.sub(site.capture_base as usize + index) = source.read(regs, &site.wide);
         }
         *base.sub(site.frame_depth + 1) = site.jit_frame as u64;
 

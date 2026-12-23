@@ -2752,9 +2752,10 @@ fn test_compile_over_mem_size_by_temporary_memory_keeps_compiling() {
     set_inline_threshold(0);
     set_call_threshold(2);
     ensure_rubyvm();
-    // Leave less room under --zjit-mem-size than compiling big() allocates for its HIR and LIR,
-    // but more than the memory the compile keeps afterwards.
-    set_mem_bytes(crate::stats::total_mem_bytes() + 512 * 1024);
+    // Leave less room under --zjit-mem-size than compiling big() allocates for its HIR,
+    // but more than the memory the compile keeps afterwards, which is mostly where each of
+    // its side exits finds the locals.
+    set_mem_bytes(crate::stats::total_mem_bytes() + 1536 * 1024);
     assert_snapshot!(inspect(r#"
         body = (0...400).map { |k| "u#{k} = #{k} + n" }.join("\n")
         eval "def big(n)\n#{body}\nu399\nend"

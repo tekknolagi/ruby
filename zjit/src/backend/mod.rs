@@ -1200,7 +1200,7 @@ impl Assembler {
                     StackMapEntry::Opnd(Opnd::UImm(value)) => writer.imm(VALUE(value as usize)),
                     StackMapEntry::Opnd(Opnd::Value(_) | Opnd::VReg { .. }) => {
                         let slot = scratch_base + 1 + captures.len() as i32;
-                        captures.push((*next_capture.next().unwrap(), slot));
+                        captures.push(*next_capture.next().unwrap());
                         writer.vreg(slot as usize - frame_depth);
                     }
                     StackMapEntry::Opnd(opnd) => unreachable!("unexpected operand in a side exit stack map: {opnd:?}"),
@@ -1221,18 +1221,21 @@ impl Assembler {
                 Opnd::Value(iseq) => self.oopmap.slot(iseq),
                 opnd => unreachable!("the ISEQ to recompile should be a constant: {opnd:?}"),
             });
+            let (sources, wide) = exit::Source::pack(&captures, &record.locations);
             exit::register_exit_site(call_addr, ExitSite {
                 reason: site.reason,
                 count_reason: site.count_reason,
                 vm_stack_size: site.exit.vm_stack_size,
                 frame_depth,
-                captures,
+                capture_base: scratch_base + 1,
+                sources,
+                wide,
                 jit_frame,
                 trace_reason: site.trace.then(|| {
                     CString::new(site.reason.to_string()).unwrap_or_else(|_| CString::new("unknown").unwrap())
                 }),
                 recompile,
-                locations: record.locations.clone(),
+                fixed: record.locations[..exit::EXIT_FIXED_LIVES].try_into().unwrap(),
                 resume: resume.expect("a function with exits has a place to continue at"),
             });
             if let Some(invariant) = site.invariant {
