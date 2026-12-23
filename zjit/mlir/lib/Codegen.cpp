@@ -291,6 +291,31 @@ int zjit_cg_function::compile(int scratchSlots, int optLevel, uint8_t *arena,
   frameSlotsConst->setAttr("value", IntegerAttr::get(i64, slots));
   frameBytesConst->setAttr("value", IntegerAttr::get(i64, slots * 8));
 
+  // The translation to LLVM IR only handles blocks that can be reached
+  {
+    Region &body = blocks[0]->getParent()->getParentOp()->getRegion(0);
+    llvm::SmallPtrSet<Block *, 32> reachable;
+    SmallVector<Block *> worklist{&body.front()};
+    reachable.insert(&body.front());
+    while (!worklist.empty()) {
+      Block *block = worklist.pop_back_val();
+      for (Block *successor : block->getSuccessors())
+        if (reachable.insert(successor).second)
+          worklist.push_back(successor);
+    }
+    SmallVector<Block *> dead;
+    for (Block &block : body)
+      if (!reachable.count(&block))
+        dead.push_back(&block);
+    for (Block *block : dead)
+      block->dropAllDefinedValueUses();
+    for (Block *block : dead)
+      for (Operation &op : *block)
+        op.dropAllReferences();
+    for (Block *block : dead)
+      block->erase();
+  }
+
   if (failed(verify(*module)))
     return fail("the function does not verify");
 
@@ -644,9 +669,9 @@ void zjit_cg_breakpoint(zjit_cg_function *f) {
   LLVM::CallIntrinsicOp::create(f->builder, f->loc, f->builder.getStringAttr("llvm.debugtrap"), ValueRange());
 }
 
-void zjit_cg_patchpoint(zjit_cg_function *f, int64_t id, int num_bytes,
-                        int64_t target, const zjit_cg_value *live,
-                        int num_live) {
+static Operation *patchpoint(zjit_cg_function *f, bool hasResult, int64_t id,
+                             int num_bytes, int64_t target,
+                             const zjit_cg_value *live, int num_live) {
   OpBuilder &b = f->builder;
   Type i32 = f->intType(32);
   SmallVector<Value> operands;
@@ -660,7 +685,23 @@ void zjit_cg_patchpoint(zjit_cg_function *f, int64_t id, int num_bytes,
   operands.push_back(LLVM::ConstantOp::create(b, f->loc, i32, int64_t(0)));
   for (int i = 0; i < num_live; i++)
     operands.push_back(f->value(live[i]));
-  LLVM::CallIntrinsicOp::create(b, f->loc, b.getStringAttr("llvm.experimental.patchpoint.void"), operands);
+  if (hasResult)
+    return LLVM::CallIntrinsicOp::create(b, f->loc, f->i64, b.getStringAttr("llvm.experimental.patchpoint.i64"), operands);
+  return LLVM::CallIntrinsicOp::create(b, f->loc, b.getStringAttr("llvm.experimental.patchpoint.void"), operands);
+}
+
+void zjit_cg_patchpoint(zjit_cg_function *f, int64_t id, int num_bytes,
+                        int64_t target, const zjit_cg_value *live,
+                        int num_live) {
+  patchpoint(f, false, id, num_bytes, target, live, num_live);
+}
+
+zjit_cg_value zjit_cg_patchpoint_value(zjit_cg_function *f, int64_t id,
+                                       int num_bytes, int64_t target,
+                                       const zjit_cg_value *live,
+                                       int num_live) {
+  Operation *op = patchpoint(f, true, id, num_bytes, target, live, num_live);
+  return f->define(op->getResult(0));
 }
 
 void zjit_cg_stackmap(zjit_cg_function *f, int64_t id,

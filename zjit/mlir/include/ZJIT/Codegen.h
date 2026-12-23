@@ -144,6 +144,11 @@ void zjit_cg_breakpoint(zjit_cg_function *function);
 void zjit_cg_patchpoint(zjit_cg_function *function, int64_t id, int num_bytes,
                         int64_t target, const zjit_cg_value *live,
                         int num_live);
+/// The same, for a `target` that returns a value.
+zjit_cg_value zjit_cg_patchpoint_value(zjit_cg_function *function, int64_t id,
+                                       int num_bytes, int64_t target,
+                                       const zjit_cg_value *live,
+                                       int num_live);
 /// `llvm.experimental.stackmap`: a stackmap record `id` and no code.
 void zjit_cg_stackmap(zjit_cg_function *function, int64_t id,
                       const zjit_cg_value *live, int num_live);
