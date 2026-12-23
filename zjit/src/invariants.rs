@@ -333,7 +333,7 @@ pub extern "C" fn rb_zjit_invalidate_no_ep_escape(iseq: IseqPtr) {
                     // JIT-to-JIT call does not write locals to the stack, so resuming
                     // the interpreter through such an exit would read garbage locals.
                     for incoming in unsafe { version.as_ref() }.incoming.iter() {
-                        incoming.unlink();
+                        incoming.unlink(cb);
                     }
                 }
             }

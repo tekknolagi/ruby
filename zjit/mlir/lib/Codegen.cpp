@@ -12,6 +12,8 @@
 #include "llvm/ExecutionEngine/RuntimeDyld.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCContext.h"
@@ -195,6 +197,7 @@ struct zjit_cg_function {
   std::string dumpText, llvmText, asmText;
   bool keepDumps = false;
   bool jitCC = false;
+  int callPatchBytes = 0;
   std::vector<uint8_t> stackMaps;
   std::vector<uint8_t> staged;
 
@@ -344,11 +347,44 @@ int zjit_cg_function::compile(int scratchSlots, int optLevel, uint8_t *arena,
   // so calls to generated code say tailcc up to here
   if (jitCC)
     function->setCallingConv(llvm::CallingConv::PreserveNone);
+  // Patchable calls say swifttailcc, and have the stack map ID for a callee.
+  // They become patchpoints with no target: the arguments are where the callee
+  // expects them, and the call instruction is left for ZJIT to write.
+  std::vector<llvm::CallInst *> patchable;
   for (llvm::BasicBlock &block : *function)
     for (llvm::Instruction &inst : block)
-      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
         if (call->getCallingConv() == llvm::CallingConv::Tail)
           call->setCallingConv(llvm::CallingConv::PreserveNone);
+        else if (call->getCallingConv() == llvm::CallingConv::SwiftTail)
+          patchable.push_back(call);
+      }
+  for (llvm::CallInst *call : patchable) {
+    llvm::ConstantInt *id = nullptr;
+    auto *callee = llvm::dyn_cast<llvm::Operator>(call->getCalledOperand());
+    if (callee && callee->getOpcode() == llvm::Instruction::IntToPtr)
+      id = llvm::dyn_cast<llvm::ConstantInt>(callee->getOperand(0));
+    if (!id)
+      return fail("a patchable call lost its stack map ID");
+    llvm::Type *int64 = llvm::Type::getInt64Ty(llvmContext);
+    llvm::Type *int32 = llvm::Type::getInt32Ty(llvmContext);
+    std::vector<llvm::Value *> operands = {
+        id, llvm::ConstantInt::get(int32, callPatchBytes),
+        llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(llvmContext)),
+        llvm::ConstantInt::get(int32, call->arg_size())};
+    for (llvm::Use &arg : call->args())
+      operands.push_back(arg.get());
+    llvm::Function *intrinsic = llvm::Intrinsic::getOrInsertDeclaration(
+        llvmModule.get(), llvm::Intrinsic::experimental_patchpoint, {int64});
+    llvm::CallInst *patchpoint =
+        llvm::CallInst::Create(intrinsic, operands, "", call->getIterator());
+    patchpoint->setCallingConv(llvm::CallingConv::PreserveNone);
+    call->replaceAllUsesWith(patchpoint);
+    call->eraseFromParent();
+    if (auto *cast = llvm::dyn_cast<llvm::Instruction>(callee))
+      if (cast->use_empty())
+        cast->eraseFromParent();
+  }
 
   // Variables become SSA values
   {
@@ -623,6 +659,29 @@ zjit_cg_value zjit_cg_call_jit(zjit_cg_function *f, zjit_cg_value callee,
   auto call = LLVM::CallOp::create(f->builder, f->loc, LLVM::LLVMFunctionType::get(f->i64, paramTypes), operands);
   call.setCConv(LLVM::cconv::CConv::Tail);
   return f->define(call.getResult());
+}
+
+zjit_cg_value zjit_cg_call_jit_patchable(zjit_cg_function *f, int64_t id,
+                                         int num_bytes,
+                                         const zjit_cg_value *args,
+                                         int num_args) {
+  SmallVector<Value> operands;
+  operands.push_back(
+      LLVM::IntToPtrOp::create(f->builder, f->loc, f->ptr, f->constant(id)));
+  for (int i = 0; i < num_args; i++)
+    operands.push_back(f->value(args[i]));
+  SmallVector<Type> paramTypes(num_args, f->i64);
+  auto call = LLVM::CallOp::create(f->builder, f->loc, LLVM::LLVMFunctionType::get(f->i64, paramTypes), operands);
+  call.setCConv(LLVM::cconv::CConv::SwiftTail);
+  f->callPatchBytes = num_bytes;
+  return f->define(call.getResult());
+}
+
+zjit_cg_value zjit_cg_return_address(zjit_cg_function *f) {
+  OpBuilder &b = f->builder;
+  Value level = LLVM::ConstantOp::create(b, f->loc, f->intType(32), int64_t(0));
+  auto address = LLVM::CallIntrinsicOp::create(b, f->loc, f->ptr, b.getStringAttr("llvm.returnaddress"), ValueRange(level));
+  return f->define(LLVM::PtrToIntOp::create(b, f->loc, f->i64, address->getResult(0)));
 }
 
 void zjit_cg_set_jit_cc(zjit_cg_function *f) { f->jitCC = true; }

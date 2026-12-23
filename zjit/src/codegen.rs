@@ -4,7 +4,9 @@
 
 mod gc_fastpath;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::RwLock;
 use std::rc::Rc;
 use std::ffi::{c_int, c_long, c_void};
 use std::slice;
@@ -216,7 +218,7 @@ pub fn invalidate_iseq_version(cb: &mut CodeBlock, iseq: IseqPtr, version: &mut 
 
         // Have JIT-to-JIT calls into the invalidated ISEQ ask for the code again
         for incoming in unsafe { version.as_ref() }.incoming.iter() {
-            incoming.unlink();
+            incoming.unlink(cb);
         }
         true
     } else {
@@ -501,6 +503,21 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
     if ZJITState::should_log_compiled_iseqs() {
         let iseq_name = iseq_get_location(iseq, 0);
         ZJITState::log_compile(iseq_name);
+    }
+    // Have the JIT-to-JIT calls ask for the code of their callees
+    for iseq_call in jit.iseq_calls.iter() {
+        let Some(call_index) = iseq_call.call_index.get() else { continue };
+        let stub = gen_call_stub(cb, iseq_call.num_args.get())?;
+        iseq_call.stub.set(Some(stub));
+        *iseq_call.sites.borrow_mut() = code.calls[call_index].clone();
+        iseq_call.unlink(cb);
+        for site in iseq_call.sites.borrow().iter() {
+            // The generated code refers to the IseqCall, so keep it for as long as the code, i.e. forever
+            register_call_site(site.raw_ptr(cb) as usize + backend::CALL_BYTES, Rc::into_raw(iseq_call.clone()));
+        }
+    }
+    if cb.has_dropped_bytes() {
+        return Err(CompileError::OutOfMemory);
     }
     // Every entry is the start of the function; the caller says which one it wants.
     // See jit_entry_selector().
@@ -3878,7 +3895,9 @@ c_callable! {
 /// This function is expected to be called repeatedly when ZJIT fails to compile the callee.
 /// We should be able to compile most (if not all) ISEQs by side-exiting at unsupported
 /// instructions, so this should be used primarily for cb.has_dropped_bytes() situations.
-extern "C" fn function_stub_hit(iseq_call_ptr: *const c_void, cfp: CfpPtr, sp: *mut VALUE, ec: EcPtr) -> *const u8 {
+extern "C" fn function_stub_hit(return_addr: usize, cfp: CfpPtr, sp: *mut VALUE, ec: EcPtr, args: *const VALUE) -> *const u8 {
+    // The call is the one that the stub returns to
+    let iseq_call_ptr = call_site(return_addr) as *const c_void;
     let code_ptr = {
         // Make sure cfp is ready to be scanned by other Ractors and GC before taking the barrier
         {
@@ -3903,6 +3922,26 @@ extern "C" fn function_stub_hit(iseq_call_ptr: *const c_void, cfp: CfpPtr, sp: *
             let ec_cfp = unsafe { ec.byte_add(RUBY_OFFSET_EC_CFP as usize) as *mut CfpPtr };
             unsafe { *ec_cfp = cfp };
             unsafe { rb_set_cfp_sp(cfp, sp) };
+
+            // If the callee fails to compile, we exit to the interpreter with the callee frame,
+            // so put the arguments in its locals first. `args` are the receiver, the arguments,
+            // and the block if the ISEQ takes one.
+            // prepare_for_exit() will reshape these around any optional positional gaps.
+            let argc = iseq_call.argc.to_usize();
+            let local_size = unsafe { get_iseq_body_local_table_size(iseq) }.to_usize();
+            let params = unsafe { iseq.params() };
+            let block_spill = params.flags.has_block().then(|| {
+                let block_local_idx: usize = params.block_start.try_into()
+                    .expect("ISEQ block_start should be non-negative");
+                (argc + 1, block_local_idx) // +1 for self
+            });
+            let spills = (0..argc).map(|arg_idx| (arg_idx + 1, arg_idx)) // +1 for self
+                .chain(block_spill);
+            for (c_arg_idx, local_idx) in spills {
+                unsafe {
+                    *sp.offset(-(local_size_and_idx_to_bp_offset(local_size, local_idx) as isize)) = *args.add(c_arg_idx);
+                }
+            }
         }
 
         let stub_hit = || {
@@ -4097,60 +4136,74 @@ fn function_stub_hit_body(cb: &mut CodeBlock, iseq_call: &IseqCall) -> Result<Co
 
     // Have the call go straight to the code from now on
     let jit_entry_ptr = jit_entry_ptrs[iseq_call.jit_entry_idx.to_usize()];
-    iseq_call.target.set(jit_entry_ptr.raw_ptr(cb) as usize);
+    iseq_call.link(cb, jit_entry_ptr);
 
     Ok(jit_entry_ptr)
 }
 
 /// Call the code of an ISEQ whose frame is pushed, with CFP and SP being that frame's.
 /// `c_args` are the receiver, the arguments, and the block if the ISEQ takes one.
-/// The call reads the address of the code out of the [IseqCall], and has function_stub_hit()
-/// find it when there's none there.
+/// This is a direct call. It goes to a stub at first, which has function_stub_hit() compile
+/// the callee and write its address into the call.
 fn gen_iseq_call(asm: &mut Assembler, iseq_call: &IseqCallRef, c_args: Vec<Opnd>) -> Opnd {
-    let iseq = iseq_call.iseq.get();
-    // The generated code refers to the IseqCall, so keep it for as long as the code, i.e. forever
-    let iseq_call_ptr = Rc::into_raw(iseq_call.clone());
-
-    let call_block = asm.new_block_here();
-    let lookup_block = asm.new_block_here();
-    let call_edge = |code: Opnd| Target::block(call_block, vec![code]);
-
-    asm_comment!(asm, "call {}", iseq_get_location(iseq, 0));
-    let code_ptr = asm.load(Opnd::const_ptr(iseq_call.target.as_ptr()));
-    let code = asm.load(Opnd::mem(64, code_ptr, 0));
-    asm.cmp(code, 0.into());
-    asm.branch(Cond::Ne, call_edge(code), Target::block(lookup_block, vec![]));
-
-    // No code yet. If the callee fails to compile, function_stub_hit() exits to the
-    // interpreter with the callee frame, so put the arguments in its locals first.
-    // prepare_for_exit() will reshape these around any optional positional gaps.
-    asm.set_current_block(lookup_block);
-    let argc = iseq_call.argc.to_usize();
-    let local_size = unsafe { get_iseq_body_local_table_size(iseq) }.to_usize();
-    let params = unsafe { iseq.params() };
-    let block_spill = params.flags.has_block().then(|| {
-        let block_local_idx: usize = params.block_start.try_into()
-            .expect("ISEQ block_start should be non-negative");
-        (argc + 1, block_local_idx) // +1 for self
-    });
-    let spills = (0..argc).map(|arg_idx| (arg_idx + 1, arg_idx)) // +1 for self
-        .chain(block_spill);
-    for (c_arg_idx, local_idx) in spills {
-        asm.store(
-            Opnd::mem(64, SP, -local_size_and_idx_to_bp_offset(local_size, local_idx) * SIZEOF_VALUE_I32),
-            c_args[c_arg_idx],
-        );
-    }
-    let compiled = asm_ccall!(asm, function_stub_hit, Opnd::const_ptr(iseq_call_ptr), CFP, SP, EC);
-    asm.cmp(compiled, 0.into());
-    asm.je(Target::ExitRet);
-    asm.jmp(call_edge(compiled));
-
-    asm.set_current_block(call_block);
-    let code = asm.new_block_param(64);
+    asm_comment!(asm, "call {}", iseq_get_location(iseq_call.iseq.get(), 0));
+    iseq_call.num_args.set(c_args.len());
     let mut args = vec![EC, CFP, SP, jit_entry_selector(iseq_call.jit_entry_idx)];
     args.extend(c_args);
-    asm.jit_call_opnd(code, args)
+    let (ret, call_index) = asm.jit_call_patchable(args);
+    iseq_call.call_index.set(Some(call_index));
+    ret
+}
+
+/// The function that a JIT-to-JIT call with `num_args` arguments calls when there's no code to
+/// call. It takes what the callee takes. It has function_stub_hit() find the callee's code and
+/// calls that, or returns Qundef for the caller to leave to the interpreter when there's none.
+fn gen_call_stub(cb: &mut CodeBlock, num_args: usize) -> Result<CodePtr, CompileError> {
+    if let Some(&stub) = ZJITState::get_call_stubs().get(&num_args) {
+        return Ok(stub);
+    }
+    let mut asm = Assembler::new(num_args, 0);
+    let args: Vec<Opnd> = (0..num_args).map(|idx| asm.param(idx)).collect();
+    let selector = asm.selector();
+    let buffer = asm.alloc_stack(num_args.max(1));
+    for (idx, &arg) in args.iter().enumerate() {
+        asm.store(Opnd::mem(64, buffer, (idx * SIZEOF_VALUE) as i32), arg);
+    }
+    let return_address = asm.return_address();
+    let code = asm_ccall!(asm, function_stub_hit, return_address, CFP, SP, EC, buffer);
+    let call_block = asm.new_block_here();
+    let fail_block = asm.new_block_here();
+    asm.cmp(code, 0.into());
+    asm.branch(Cond::Ne, Target::block(call_block, vec![]), Target::block(fail_block, vec![]));
+
+    asm.set_current_block(fail_block);
+    asm.cret(Qundef.into());
+
+    asm.set_current_block(call_block);
+    let mut call_args = vec![EC, CFP, SP, selector];
+    call_args.extend(args);
+    let ret = asm.jit_call_opnd(code, call_args);
+    asm.cret(ret);
+
+    let stub = asm.compile(cb)?.entry;
+    ZJITState::get_call_stubs().insert(num_args, stub);
+    Ok(stub)
+}
+
+/// JIT-to-JIT calls by the address that they return to
+static CALL_SITES: RwLock<Option<HashMap<usize, usize>>> = RwLock::new(None);
+
+/// Have function_stub_hit() know the call that returns to `return_addr`
+fn register_call_site(return_addr: usize, iseq_call: *const IseqCall) {
+    let mut sites = CALL_SITES.write().unwrap();
+    sites.get_or_insert_with(HashMap::new).insert(return_addr, iseq_call as usize);
+}
+
+/// The call that returns to `return_addr`
+fn call_site(return_addr: usize) -> *const IseqCall {
+    let sites = CALL_SITES.read().unwrap();
+    let iseq_call = sites.as_ref().and_then(|sites| sites.get(&return_addr).copied());
+    iseq_call.expect("a call stub is only called from JIT-to-JIT calls") as *const IseqCall
 }
 
 /// What the interpreter calls to run compiled code: `func` is what
@@ -4330,9 +4383,17 @@ pub struct IseqCall {
     /// Argument count passing to the HIR function
     argc: u16,
 
-    /// Address of the callee's code, or 0 for the call to ask function_stub_hit() for it.
-    /// Generated code reads this before every call.
-    target: Cell<usize>,
+    /// Index of the call among the patchable calls of the function it's in, once it's generated
+    call_index: Cell<Option<usize>>,
+
+    /// Number of arguments that the call passes: the receiver, the arguments, and maybe a block
+    num_args: Cell<usize>,
+
+    /// Where the call instructions are. LLVM may make copies of a call.
+    sites: RefCell<Vec<CodePtr>>,
+
+    /// What the call goes to when it has no code to call. See gen_call_stub().
+    stub: Cell<Option<CodePtr>>,
 }
 
 pub type IseqCallRef = Rc<IseqCall>;
@@ -4342,16 +4403,28 @@ impl IseqCall {
     fn new(iseq: IseqPtr, jit_entry_idx: u16, argc: u16) -> IseqCallRef {
         let iseq_call = IseqCall {
             iseq: Cell::new(iseq),
-            target: Cell::new(0),
+            call_index: Cell::new(None),
+            num_args: Cell::new(0),
+            sites: RefCell::new(vec![]),
+            stub: Cell::new(None),
             jit_entry_idx,
             argc,
         };
         Rc::new(iseq_call)
     }
 
+    /// Have the call go to `target`
+    fn link(&self, cb: &mut CodeBlock, target: CodePtr) {
+        for &site in self.sites.borrow().iter() {
+            backend::write_call(cb, site, target);
+        }
+    }
+
     /// Forget the callee's code, so that the next call asks for it again
-    pub fn unlink(&self) {
-        self.target.set(0);
+    pub fn unlink(&self, cb: &mut CodeBlock) {
+        if let Some(stub) = self.stub.get() {
+            self.link(cb, stub);
+        }
     }
 }
 

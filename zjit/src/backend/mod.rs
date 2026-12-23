@@ -357,7 +357,13 @@ pub struct CompiledCode {
     pub patch_points: Vec<(Invariant, CodePtr)>,
     /// The slots of the heap objects that the code refers to
     pub oops: Vec<*mut VALUE>,
+    /// For each [Assembler::jit_call_patchable], where its call instruction is. It's in several
+    /// places when LLVM made copies of the call, and nowhere when LLVM found it to be unreachable.
+    pub calls: Vec<Vec<CodePtr>>,
 }
+
+/// Stack map IDs from here on are for patchable calls
+const CALL_ID_BASE: u64 = 1 << 32;
 
 /// Number of the function parameters that aren't arguments: ec, cfp, sp and the entry to run
 pub const NUM_FIXED_PARAMS: usize = 4;
@@ -382,6 +388,8 @@ pub struct Assembler {
     exit_blocks: HashMap<(SideExit, Option<String>), CgBlock>,
     /// The number of calls emitted so far, to tell if there's one between two patch points
     num_calls: usize,
+    /// The number of patchable calls emitted so far
+    num_patchable_calls: usize,
     /// The block, `num_calls`, and site of the patch point emitted last
     last_patch_point: Option<(usize, usize, usize)>,
     /// The size of the VM stack that the next C call must leave alone
@@ -432,6 +440,7 @@ impl Assembler {
                 sites: vec![],
                 exit_blocks: HashMap::new(),
                 num_calls: 0,
+                num_patchable_calls: 0,
                 last_patch_point: None,
                 leaf_ccall_stack_size: None,
             }
@@ -481,6 +490,19 @@ impl Assembler {
     /// The function's `idx`-th argument
     pub fn param(&mut self, idx: usize) -> Opnd {
         let idx = unsafe { (self.lib.param)(self.f, (NUM_FIXED_PARAMS + idx) as c_int) };
+        Opnd::VReg { idx, num_bits: 64 }
+    }
+
+    /// The entry that the caller asked for
+    pub fn selector(&mut self) -> Opnd {
+        let idx = unsafe { (self.lib.param)(self.f, (NUM_FIXED_PARAMS - 1) as c_int) };
+        Opnd::VReg { idx, num_bits: 64 }
+    }
+
+    /// The address that the function returns to
+    pub fn return_address(&mut self) -> Opnd {
+        let f = self.open();
+        let idx = unsafe { (self.lib.return_address)(f) };
         Opnd::VReg { idx, num_bits: 64 }
     }
 
@@ -931,6 +953,21 @@ impl Assembler {
         self.call_value(callee, opnds, true)
     }
 
+    /// Call a generated function that isn't known yet. The call instruction is left out:
+    /// [CompiledCode::calls] says where it goes, at the index that this returns with the result,
+    /// and [write_call] writes it.
+    pub fn jit_call_patchable(&mut self, opnds: Vec<Opnd>) -> (Opnd, usize) {
+        let args = self.vals(&opnds);
+        let f = self.open();
+        let index = self.num_patchable_calls;
+        self.num_patchable_calls += 1;
+        self.num_calls += 1;
+        let idx = unsafe {
+            (self.lib.call_jit_patchable)(f, (CALL_ID_BASE + index as u64) as i64, PATCH_POINT_BYTES as c_int, args.as_ptr(), args.len() as c_int)
+        };
+        (Opnd::VReg { idx, num_bits: 64 }, index)
+    }
+
     pub fn count_call_to(&mut self, fn_name: &str) {
         self.count_call_to_with(|| fn_name.to_string());
     }
@@ -1229,7 +1266,12 @@ impl Assembler {
             .map(|record| entry_addr + record.offset as usize);
         let mut patch_points = vec![];
         let mut jit_frames: Vec<Option<*const JITFrame>> = vec![None; self.sites.len()];
-        for record in records.iter().filter(|record| record.id != 0) {
+        let mut calls = vec![vec![]; self.num_patchable_calls];
+        for record in records.iter().filter(|record| record.id >= CALL_ID_BASE) {
+            let call_addr = entry_addr + record.offset as usize;
+            calls[(record.id - CALL_ID_BASE) as usize].push(start_ptr.add_bytes(call_addr - start_addr));
+        }
+        for record in records.iter().filter(|record| record.id != 0 && record.id < CALL_ID_BASE) {
             let index = record.id as usize - 1;
             let site = &self.sites[index];
             let call_addr = entry_addr + record.offset as usize;
@@ -1289,7 +1331,7 @@ impl Assembler {
             }
         }
 
-        Ok(CompiledCode { entry, patch_points, oops: self.oopmap.take() })
+        Ok(CompiledCode { entry, patch_points, oops: self.oopmap.take(), calls })
     }
 }
 
@@ -1300,6 +1342,17 @@ pub fn write_patch_point_call(cb: &mut CodeBlock, patch_point: CodePtr) {
     cb.with_write_ptr(patch_point, |cb| cb.write_bytes(&bytes));
     unsafe { rb_jit_icache_invalidate(address as *mut _, (address + bytes.len()) as *mut _) };
 }
+
+/// Write a call to `target` into the room that [Assembler::jit_call_patchable] left at `call`
+pub fn write_call(cb: &mut CodeBlock, call: CodePtr, target: CodePtr) {
+    let address = call.raw_ptr(cb) as usize;
+    let bytes = exit::patch_point_call_bytes(address, target.raw_ptr(cb) as usize);
+    cb.with_write_ptr(call, |cb| cb.write_bytes(&bytes));
+    unsafe { rb_jit_icache_invalidate(address as *mut _, (address + bytes.len()) as *mut _) };
+}
+
+/// The size of the call instruction that [write_call] writes
+pub const CALL_BYTES: usize = PATCH_POINT_BYTES;
 
 /// Notes in generated code. There is nowhere to put them at the moment.
 macro_rules! asm_comment {

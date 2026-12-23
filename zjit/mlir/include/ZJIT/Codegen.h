@@ -101,6 +101,15 @@ zjit_cg_value zjit_cg_call(zjit_cg_function *function, zjit_cg_value callee,
 /// zjit_cg_set_jit_cc().
 zjit_cg_value zjit_cg_call_jit(zjit_cg_function *function, zjit_cg_value callee,
                                const zjit_cg_value *args, int num_args);
+/// Like zjit_cg_call_jit(), but the call instruction has no target yet. It is
+/// `num_bytes` of room for a direct call, which the stack map record `id`
+/// gives the address of.
+zjit_cg_value zjit_cg_call_jit_patchable(zjit_cg_function *function, int64_t id,
+                                         int num_bytes,
+                                         const zjit_cg_value *args,
+                                         int num_args);
+/// The address that the function returns to.
+zjit_cg_value zjit_cg_return_address(zjit_cg_function *function);
 /// Give the function the calling convention of generated code, in which no
 /// register survives a call, instead of C's. Generated functions call each
 /// other a lot and return early a lot, and this way they don't save registers
