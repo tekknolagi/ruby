@@ -8,6 +8,10 @@ need profiles ported to C++ on top of it. They come in two forms:
   place of its own while compiling (`--zjit-mlir`);
 - `zjit-opt`, an `mlir-opt`-style driver for working on the passes offline.
 
+`libzjit-mlir` is also ZJIT's only code generator: ZJIT has no backend of its
+own any more, and `--zjit` doesn't work without the library. See "Machine
+code" below.
+
 ## Build
 
 Needs LLVM/MLIR (developed against Homebrew LLVM 23) and a Ruby to generate the
@@ -57,6 +61,37 @@ neither MLIR headers nor bindings to build.
 
 `make zjit-test` runs ZJIT's unit tests through the library when `ZJIT_MLIR`
 is set to its path.
+
+## Machine code
+
+ZJIT lowers each HIR function to a function in MLIR's LLVM dialect through the
+`zjit_cg_*` builders in include/ZJIT/Codegen.h (zjit/src/backend/mod.rs keeps
+the shape of the assembler that zjit/src/codegen.rs was written against).
+The library translates it to LLVM IR, optimizes it, and compiles it in memory
+for the address that ZJIT is going to put it at. ZJIT finds the library at
+`--zjit-mlir`, or `ZJIT_MLIR`, or where the build above leaves it.
+`ZJIT_LLVM_OPT` sets the optimization level (0 to 3, 2 by default).
+
+- A compiled function is `i64 fn(ec, cfp, sp, selector, args...)`. `selector`
+  picks the entry: 0 for the interpreter's, `n + 1` for the JIT-to-JIT entry
+  that has `n` optional parameters filled in. A JIT-to-JIT call reads the
+  address to call out of its `IseqCall`, and asks `function_stub_hit` to
+  compile the callee when there's none.
+- A side exit is an `llvm.experimental.patchpoint` that calls
+  `zjit_exit_thunk`. The handler behind it looks the call up by its return
+  address, copies the values that the interpreter needs from where LLVM's
+  stack map says they are into the function's frame, materializes the frames,
+  and continues at the function's block that returns `Qundef`.
+- An invariant `PatchPoint` is a patchpoint with no target, which is room for
+  that same call. Invalidation writes the call.
+- A call that can raise or allocate has its `JITFrame` stack map point at
+  slots in the function's frame, which the values it needs are stored in
+  when they're defined.
+- Heap objects that the code refers to are loaded from the oopmap, slots that
+  the GC marks and updates through the ISEQ's payload.
+
+`--zjit-dump-lir` prints the LLVM dialect function, and `--zjit-dump-disasm`
+the assembly that LLVM emits.
 
 ## Getting IR
 
