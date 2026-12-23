@@ -324,7 +324,7 @@ type GenFunctionResult = (IseqCodePtrs, Vec<*mut VALUE>, Vec<(Invariant, CodePtr
 
 /// Compile a function
 fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, function: &Function) -> Result<GenFunctionResult, CompileError> {
-    let (jit, asm, num_jit_entries) = trace_compile_phase("codegen", || {
+    let (jit, asm, num_jit_entries, interp_entry_args) = trace_compile_phase("codegen", || -> Result<_, CompileError> {
         // Reserve one JITFrame slot per simultaneously live frame. The top-level
         // frame is depth 0, and each level of inlining adds another frame that
         // can be on the CFP chain at the same time, so we need
@@ -351,7 +351,23 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
                 }
             }
         }
-        let mut asm = Assembler::new(num_args, jit_frame_size);
+        // A function that compiled code enters in more than one place takes the entry to run
+        // before its arguments. Otherwise the function is its JIT entry when it has one, and
+        // the interpreter gets to it through code of its own: see gen_interp_entry().
+        let takes_selector = iseq_takes_entry_selector(iseq);
+        let arg_base = usize::from(takes_selector);
+        let interp_entry_args = match function.jit_entry_blocks() {
+            [jit_entry_block] if !takes_selector => {
+                let Some(args) = interp_entry_args(function, *jit_entry_block) else {
+                    debug!("ZJIT: gen_function: the interpreter entry can't go through the JIT entry: {}", iseq_get_location(iseq, 0));
+                    return Err(CompileError::CodegenFailure);
+                };
+                Some(args)
+            }
+            _ => None,
+        };
+        let skipped_block = interp_entry_args.as_ref().map(|_| function.interp_entry_block());
+        let mut asm = Assembler::new(arg_base + num_args, jit_frame_size);
         // The block that the function starts at, which picks the entry to run
         let dispatch_block = asm.current_block_id();
 
@@ -363,7 +379,7 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
         // Create all basic blocks corresponding to HIR basic blocks
         for (rpo_idx, &block_id) in reverse_post_order.iter().enumerate() {
             // Skip the entries superblock -- it's an internal CFG artifact
-            if block_id == function.entries_block { continue; }
+            if block_id == function.entries_block || Some(block_id) == skipped_block { continue; }
             let lir_block_id = asm.new_block(block_id, function.is_entry_block(block_id), rpo_idx);
             hir_to_lir[block_id] = Some(lir_block_id);
         }
@@ -380,7 +396,7 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
         // Compile each basic block
         for &block_id in reverse_post_order.iter() {
             // Skip the entries superblock -- it's an internal CFG artifact
-            if block_id == function.entries_block { continue; }
+            if block_id == function.entries_block || Some(block_id) == skipped_block { continue; }
             // Set the current block to the backend block that corresponds to this
             // HIR block.
             let lir_block_id = hir_to_lir[block_id].unwrap();
@@ -412,7 +428,7 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
                     // These don't have operands, so fake a ResolvedInsnId.
                     match *crate::hir::ResolvedInsnId(insn_id).insn(function) {
                         Insn::LoadArg { idx, .. } => {
-                            jit.opnds[insn_id] = Some(asm.param(idx as usize));
+                            jit.opnds[insn_id] = Some(asm.param(arg_base + idx as usize));
                         }
                         Insn::EntryPoint { jit_entry_idx: Some(jit_entry_idx) } => jit_entries.push((jit_entry_idx, lir_block_id)),
                         Insn::EntryPoint { jit_entry_idx: None } => interp_entry = Some(lir_block_id),
@@ -482,19 +498,27 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
             }
         }
 
-        // Have the function start by going to the entry that its caller asks for: 0 is the
-        // interpreter entry, and `jit_entry_idx + 1` is a JIT entry.
         asm.set_current_block(dispatch_block);
-        let mut entries = vec![interp_entry.expect("a function should have an interpreter entry")];
         jit_entries.sort_by_key(|&(jit_entry_idx, _)| jit_entry_idx);
-        for (expected_idx, &(jit_entry_idx, block)) in jit_entries.iter().enumerate() {
+        for (expected_idx, &(jit_entry_idx, _)) in jit_entries.iter().enumerate() {
             assert_eq!(expected_idx, jit_entry_idx, "JIT entries should be numbered from 0 without gaps");
-            entries.push(block);
         }
-        asm.entry_switch(&entries);
+        if takes_selector {
+            // Have the function start by going to the entry that its caller asks for: 0 is the
+            // interpreter entry, and `jit_entry_idx + 1` is a JIT entry.
+            let mut entries = vec![interp_entry.expect("a function should have an interpreter entry")];
+            entries.extend(jit_entries.iter().map(|&(_, block)| block));
+            let selector = asm.param(0);
+            asm.entry_switch(selector, &entries);
+        } else if interp_entry_args.is_some() {
+            asm.enter(jit_entries[0].1);
+        } else {
+            assert!(jit_entries.is_empty(), "compiled code should only enter the function in one place");
+            asm.enter(interp_entry.expect("a function should have an interpreter entry"));
+        }
 
-        (jit, asm, jit_entries.len())
-    });
+        Ok((jit, asm, jit_entries.len(), interp_entry_args))
+    })?;
 
     // Generate code if everything can be compiled
     let code = asm.compile(cb)?;
@@ -519,15 +543,85 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
     if cb.has_dropped_bytes() {
         return Err(CompileError::OutOfMemory);
     }
-    // Every entry is the start of the function; the caller says which one it wants.
-    // See jit_entry_selector().
+    // A function that takes a selector has its entries start in the same place
     let jit_entry_ptrs = vec![start_ptr; num_jit_entries];
+    let start_ptr = match interp_entry_args {
+        Some(args) => gen_interp_entry(cb, version, function, start_ptr, &args)?,
+        None => start_ptr,
+    };
     Ok((IseqCodePtrs { start_ptr, jit_entry_ptrs }, code.oops, code.patch_points, jit.iseq_calls))
 }
 
-/// What a caller passes to a compiled function to have it run a JIT entry. The interpreter entry is 0.
-fn jit_entry_selector(jit_entry_idx: u16) -> Opnd {
-    Opnd::UImm(u64::from(jit_entry_idx) + 1)
+/// Whether the code of `iseq` takes the entry to run before its arguments: 0 for the interpreter
+/// entry, and `jit_entry_idx + 1` for a JIT entry. That's so when compiled code can enter it in
+/// more than one place, which is what optional parameters make for. Other ISEQs don't pay for
+/// picking an entry.
+fn iseq_takes_entry_selector(iseq: IseqPtr) -> bool {
+    unsafe { iseq.opt_table_slice() }.len() > 1
+}
+
+/// For a function with one JIT entry, find what the interpreter entry would pass to the JIT entry
+/// to run the same code: the instruction for each argument, or None for an argument that the
+/// function makes no use of. This returns None when the interpreter entry does something else
+/// than going where the JIT entry goes.
+fn interp_entry_args(function: &Function, jit_entry_block: hir::BlockId) -> Option<Vec<Option<InsnId>>> {
+    let jump = |block: hir::BlockId| match function.find(*function.block(block).insns().last()?) {
+        Insn::Jump(edge) => Some(edge),
+        _ => None,
+    };
+    let interp_edge = jump(function.interp_entry_block())?;
+    let jit_edge = jump(jit_entry_block)?;
+    if interp_edge.target != jit_edge.target || interp_edge.args.len() != jit_edge.args.len() {
+        return None;
+    }
+    let mut args: Vec<Option<InsnId>> = vec![];
+    for (&interp_arg, &jit_arg) in interp_edge.args.iter().zip(jit_edge.args.iter()) {
+        let interp_arg = function.find_id(interp_arg);
+        match function.find(jit_arg) {
+            Insn::LoadArg { idx, .. } => {
+                let idx = idx as usize;
+                if args.len() <= idx {
+                    args.resize(idx + 1, None);
+                }
+                if args[idx].is_some_and(|other| other != interp_arg) {
+                    return None;
+                }
+                args[idx] = Some(interp_arg);
+            }
+            Insn::Const { val: jit_val } => match function.find(interp_arg) {
+                Insn::Const { val: interp_val } if interp_val == jit_val => {}
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(args)
+}
+
+/// Compile what the interpreter calls to run a function with one JIT entry at `jit_entry`: code
+/// that reads from the frame what the JIT entry takes as arguments, which are `args`, and calls
+/// it. Returns the address of the code.
+fn gen_interp_entry(cb: &mut CodeBlock, version: IseqVersionRef, function: &Function, jit_entry: CodePtr, args: &[Option<InsnId>]) -> Result<CodePtr, CompileError> {
+    let mut jit = JITState::new(version, function.num_insns(), 0);
+    let mut asm = Assembler::new(0, 0);
+    for &insn_id in function.block(function.interp_entry_block()).insns() {
+        let insn = function.find(insn_id);
+        match insn {
+            // The JIT entry does these
+            Insn::EntryPoint { .. } | Insn::IncrCounterPtr { .. } | Insn::Jump(_) => {}
+            _ => {
+                if gen_insn(&mut jit, &mut asm, function, insn_id, &insn).is_err() {
+                    debug!("ZJIT: gen_interp_entry: Failed to compile insn: {insn_id} {insn}");
+                    return Err(CompileError::CodegenFailure);
+                }
+            }
+        }
+    }
+    let mut call_args = vec![EC, CFP, SP];
+    call_args.extend(args.iter().map(|arg| arg.map_or(Opnd::Value(Qnil), |arg| jit.get_opnd(arg))));
+    let ret = asm.jit_call_opnd(Opnd::const_ptr(jit_entry.raw_ptr(cb)), call_args);
+    asm.cret(ret);
+    Ok(asm.compile(cb)?.entry)
 }
 
 /// Compile an instruction
@@ -3928,6 +4022,8 @@ extern "C" fn function_stub_hit(return_addr: usize, cfp: CfpPtr, sp: *mut VALUE,
             // and the block if the ISEQ takes one.
             // prepare_for_exit() will reshape these around any optional positional gaps.
             let argc = iseq_call.argc.to_usize();
+            // The entry to run comes before them when the ISEQ takes one
+            let args = unsafe { args.add(usize::from(iseq_takes_entry_selector(iseq))) };
             let local_size = unsafe { get_iseq_body_local_table_size(iseq) }.to_usize();
             let params = unsafe { iseq.params() };
             let block_spill = params.flags.has_block().then(|| {
@@ -4142,14 +4238,18 @@ fn function_stub_hit_body(cb: &mut CodeBlock, iseq_call: &IseqCall) -> Result<Co
 }
 
 /// Call the code of an ISEQ whose frame is pushed, with CFP and SP being that frame's.
-/// `c_args` are the receiver, the arguments, and the block if the ISEQ takes one.
+/// `c_args` are the receiver, the arguments, and the block if the ISEQ takes one. The entry to
+/// run goes before them when the ISEQ has several: see iseq_takes_entry_selector().
 /// This is a direct call. It goes to a stub at first, which has function_stub_hit() compile
 /// the callee and write its address into the call.
 fn gen_iseq_call(asm: &mut Assembler, iseq_call: &IseqCallRef, c_args: Vec<Opnd>) -> Opnd {
     asm_comment!(asm, "call {}", iseq_get_location(iseq_call.iseq.get(), 0));
-    iseq_call.num_args.set(c_args.len());
-    let mut args = vec![EC, CFP, SP, jit_entry_selector(iseq_call.jit_entry_idx)];
+    let mut args = vec![EC, CFP, SP];
+    if iseq_takes_entry_selector(iseq_call.iseq.get()) {
+        args.push(Opnd::UImm(u64::from(iseq_call.jit_entry_idx) + 1));
+    }
     args.extend(c_args);
+    iseq_call.num_args.set(args.len() - 3);
     let (ret, call_index) = asm.jit_call_patchable(args);
     iseq_call.call_index.set(Some(call_index));
     ret
@@ -4164,7 +4264,6 @@ fn gen_call_stub(cb: &mut CodeBlock, num_args: usize) -> Result<CodePtr, Compile
     }
     let mut asm = Assembler::new(num_args, 0);
     let args: Vec<Opnd> = (0..num_args).map(|idx| asm.param(idx)).collect();
-    let selector = asm.selector();
     let buffer = asm.alloc_stack(num_args.max(1));
     for (idx, &arg) in args.iter().enumerate() {
         asm.store(Opnd::mem(64, buffer, (idx * SIZEOF_VALUE) as i32), arg);
@@ -4180,7 +4279,7 @@ fn gen_call_stub(cb: &mut CodeBlock, num_args: usize) -> Result<CodePtr, Compile
     asm.cret(Qundef.into());
 
     asm.set_current_block(call_block);
-    let mut call_args = vec![EC, CFP, SP, selector];
+    let mut call_args = vec![EC, CFP, SP];
     call_args.extend(args);
     let ret = asm.jit_call_opnd(code, call_args);
     asm.cret(ret);

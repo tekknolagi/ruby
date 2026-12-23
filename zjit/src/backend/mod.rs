@@ -365,8 +365,8 @@ pub struct CompiledCode {
 /// Stack map IDs from here on are for patchable calls
 const CALL_ID_BASE: u64 = 1 << 32;
 
-/// Number of the function parameters that aren't arguments: ec, cfp, sp and the entry to run
-pub const NUM_FIXED_PARAMS: usize = 4;
+/// Number of the function parameters that aren't arguments: ec, cfp and sp
+pub const NUM_FIXED_PARAMS: usize = 3;
 
 /// Object through which we build one function
 pub struct Assembler {
@@ -384,6 +384,8 @@ pub struct Assembler {
     oop_frame_slots: HashMap<VALUE, i32>,
     /// The block that returns `Qundef`
     exit_ret: Option<CgBlock>,
+    /// Whether the function itself branches to `exit_ret`
+    exit_ret_used: bool,
     sites: Vec<PendingSite>,
     exit_blocks: HashMap<(SideExit, Option<String>), CgBlock>,
     /// The number of calls emitted so far, to tell if there's one between two patch points
@@ -407,8 +409,7 @@ impl Drop for Assembler {
 }
 
 impl Assembler {
-    /// Start a function that takes ec, cfp, sp, the index of the entry to run, and `num_args`
-    /// arguments. The first `fixed_frame_slots` slots of the frame area are the caller's to use.
+    /// Start a function that takes ec, cfp, sp, and `num_args` arguments. The first `fixed_frame_slots` slots of the frame area are the caller's to use.
     /// The current block is the one the function starts at. The function has the calling
     /// convention of generated code: [Assembler::jit_call_opnd] and [exit::zjit_enter] call it.
     pub fn new(num_args: usize, fixed_frame_slots: usize) -> Self {
@@ -441,6 +442,7 @@ impl Assembler {
                 oopmap: OopMap::default(),
                 oop_frame_slots: HashMap::new(),
                 exit_ret: None,
+                exit_ret_used: false,
                 sites: vec![],
                 exit_blocks: HashMap::new(),
                 num_calls: 0,
@@ -499,12 +501,6 @@ impl Assembler {
         Opnd::VReg { idx, num_bits: 64 }
     }
 
-    /// The entry that the caller asked for
-    pub fn selector(&mut self) -> Opnd {
-        let idx = unsafe { (self.lib.param)(self.f, (NUM_FIXED_PARAMS - 1) as c_int) };
-        Opnd::VReg { idx, num_bits: 64 }
-    }
-
     /// The address that the function returns to
     pub fn return_address(&mut self) -> Opnd {
         let f = self.open();
@@ -512,12 +508,27 @@ impl Assembler {
         Opnd::VReg { idx, num_bits: 64 }
     }
 
+    /// End the block the function starts at by going to the function's only entry
+    pub fn enter(&mut self, entry: BlockId) {
+        let f = self.open();
+        // The exit handler continues at the block that returns Qundef. When the function only gets
+        // there through patch points, nothing in it branches there, so keep the block with a
+        // branch that is never taken: there's always an EC.
+        match self.exit_ret {
+            Some(exit_ret) if self.exit_blocks.is_empty() && !self.exit_ret_used => unsafe {
+                (self.lib.switch)(f, self.ec, entry.0 as CgBlock, [exit_ret].as_ptr(), 1);
+            }
+            _ => unsafe { (self.lib.br)(f, entry.0 as CgBlock, std::ptr::null(), 0) },
+        }
+        self.blocks[self.current].terminated = true;
+    }
+
     /// End the block the function starts at by going to the entry that the caller asked for:
-    /// `entries[i]` when it passed `i`.
-    pub fn entry_switch(&mut self, entries: &[BlockId]) {
+    /// `entries[i]` when `selector` is `i`.
+    pub fn entry_switch(&mut self, selector: Opnd, entries: &[BlockId]) {
+        let selector = self.val(selector);
         let f = self.open();
         let BlockInfo { hir_block_id, rpo_index, .. } = self.blocks[self.current];
-        let selector = unsafe { (self.lib.param)(f, 3) };
         let otherwise = self.new_cg_block(hir_block_id, rpo_index);
         let mut cases: Vec<CgBlock> = entries.iter().map(|block| block.0 as CgBlock).collect();
         // The exit handler continues at the block that returns Qundef. When the function only gets
@@ -838,7 +849,10 @@ impl Assembler {
                 (edge.target.0 as CgBlock, args)
             }
             Target::SideExit(exit) => (self.exit_block(*exit), vec![]),
-            Target::ExitRet => (self.exit_ret_block(), vec![]),
+            Target::ExitRet => {
+                self.exit_ret_used = true;
+                (self.exit_ret_block(), vec![])
+            }
         }
     }
 
@@ -1288,6 +1302,14 @@ impl Assembler {
         // Tell the exit handler about the exits
         let resume = records.iter().find(|record| record.id == 0)
             .map(|record| entry_addr + record.offset as usize);
+        if resume.is_none() && !self.sites.is_empty() {
+            // LLVM found that the function never gets to the block that exits continue at
+            if records.iter().any(|record| record.id != 0 && record.id < CALL_ID_BASE) {
+                eprintln!("ZJIT: LLVM left out the block that side exits return from");
+                return Err(CompileError::CodegenFailure);
+            }
+        }
+        let resume = resume.unwrap_or(0);
         let mut patch_points = vec![];
         let mut jit_frames: Vec<Option<*const JITFrame>> = vec![None; self.sites.len()];
         let mut calls = vec![vec![]; self.num_patchable_calls];
@@ -1372,7 +1394,7 @@ impl Assembler {
                 }),
                 recompile,
                 fixed: record.locations[..exit::EXIT_FIXED_LIVES].try_into().unwrap(),
-                resume: resume.expect("a function with exits has a place to continue at"),
+                resume,
             });
             for &invariant in site.invariants.iter() {
                 patch_points.push((invariant, start_ptr.add_bytes(call_addr - start_addr)));

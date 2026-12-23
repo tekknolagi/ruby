@@ -8424,6 +8424,16 @@ impl Function {
         entry_blocks
     }
 
+    /// The block that the interpreter enters the function at
+    pub fn interp_entry_block(&self) -> BlockId {
+        self.entry_block
+    }
+
+    /// The blocks that compiled code enters the function at, by `jit_entry_idx`
+    pub fn jit_entry_blocks(&self) -> &[BlockId] {
+        &self.jit_entry_blocks
+    }
+
     pub fn is_entry_block(&self, block_id: BlockId) -> bool {
         self.entry_block == block_id || self.jit_entry_blocks.contains(&block_id)
     }
