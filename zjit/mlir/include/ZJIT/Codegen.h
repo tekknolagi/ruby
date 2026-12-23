@@ -117,6 +117,8 @@ zjit_cg_value zjit_cg_frame_base(zjit_cg_function *function);
 /// The frame slot that always holds `value` once it is defined, for something
 /// outside the function to read it while a call is in progress.
 int32_t zjit_cg_home_slot(zjit_cg_function *function, zjit_cg_value value);
+/// A frame slot that the caller fills by itself.
+int32_t zjit_cg_frame_slot_new(zjit_cg_function *function);
 /// The number of slots handed out so far: fixed and home.
 int32_t zjit_cg_frame_slots(const zjit_cg_function *function);
 
@@ -133,6 +135,8 @@ void zjit_cg_switch(zjit_cg_function *function, zjit_cg_value value,
 void zjit_cg_ret(zjit_cg_function *function, zjit_cg_value value);
 /// Trap; end the block.
 void zjit_cg_abort(zjit_cg_function *function);
+/// Stop in a debugger, then carry on.
+void zjit_cg_breakpoint(zjit_cg_function *function);
 
 /// `llvm.experimental.patchpoint`: `num_bytes` of code that calls `target`, or
 /// that does nothing if `target` is 0, and a stackmap record `id` saying where

@@ -595,6 +595,8 @@ int32_t zjit_cg_home_slot(zjit_cg_function *f, zjit_cg_value id) {
   return slot;
 }
 
+int32_t zjit_cg_frame_slot_new(zjit_cg_function *f) { return ++f->frameSlots; }
+
 int32_t zjit_cg_frame_slots(const zjit_cg_function *f) { return f->frameSlots; }
 
 void zjit_cg_br(zjit_cg_function *f, zjit_cg_block dest,
@@ -636,6 +638,10 @@ void zjit_cg_ret(zjit_cg_function *f, zjit_cg_value value) {
 void zjit_cg_abort(zjit_cg_function *f) {
   LLVM::Trap::create(f->builder, f->loc);
   LLVM::UnreachableOp::create(f->builder, f->loc);
+}
+
+void zjit_cg_breakpoint(zjit_cg_function *f) {
+  LLVM::CallIntrinsicOp::create(f->builder, f->loc, f->builder.getStringAttr("llvm.debugtrap"), ValueRange());
 }
 
 void zjit_cg_patchpoint(zjit_cg_function *f, int64_t id, int num_bytes,
