@@ -17,6 +17,7 @@
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/ObjectFile.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
@@ -359,6 +360,33 @@ int zjit_cg_function::compile(int scratchSlots, int optLevel, uint8_t *arena,
     if (!allocas.empty()) {
       llvm::DominatorTree dominators(*function);
       llvm::PromoteMemToReg(allocas, dominators);
+    }
+  }
+
+  // The shim writes straight-line code with no memory of what it wrote before,
+  // like moving the frame pointers for a call and moving them back afterwards.
+  // A little cleanup before instruction selection, which only sees one block
+  // at a time, keeps such values out of the way of calls.
+  if (optLevel > 0) {
+    const char *pipeline = getenv("ZJIT_LLVM_PASSES");
+    if (!pipeline)
+      pipeline = "early-cse,instcombine<no-verify-fixpoint>";
+    if (*pipeline) {
+      llvm::PassBuilder passBuilder(machine);
+      llvm::LoopAnalysisManager loopAnalyses;
+      llvm::FunctionAnalysisManager functionAnalyses;
+      llvm::CGSCCAnalysisManager cgsccAnalyses;
+      llvm::ModuleAnalysisManager moduleAnalyses;
+      passBuilder.registerModuleAnalyses(moduleAnalyses);
+      passBuilder.registerCGSCCAnalyses(cgsccAnalyses);
+      passBuilder.registerFunctionAnalyses(functionAnalyses);
+      passBuilder.registerLoopAnalyses(loopAnalyses);
+      passBuilder.crossRegisterProxies(loopAnalyses, functionAnalyses,
+                                       cgsccAnalyses, moduleAnalyses);
+      llvm::FunctionPassManager passes;
+      if (auto err = passBuilder.parsePassPipeline(passes, pipeline))
+        return fail("bad ZJIT_LLVM_PASSES: " + llvm::toString(std::move(err)));
+      passes.run(*function, functionAnalyses);
     }
   }
 
