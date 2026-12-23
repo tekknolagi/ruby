@@ -91,9 +91,19 @@ for the address that ZJIT is going to put it at. ZJIT finds the library at
   one instruction. Invalidation writes a call there to a trampoline at the
   end of the function, which jumps to `zjit_exit_thunk`. Patch points that
   follow each other with no call in between and the same exit share one.
-- A call that can raise or allocate has its `JITFrame` stack map point at
+- A C call that can raise or allocate has its `JITFrame` stack map point at
   slots in the function's frame, which the values it needs are stored in
-  when they're defined.
+  when they're defined. They stay in registers too, as C saves those.
+- A call to compiled code is an `llvm.experimental.gc.statepoint` with no
+  target, which is room for one call instruction that ZJIT writes: to a stub
+  that compiles the callee at first, then to the callee. The caller's frame
+  values are its `deopt` operands, with the frame area first to say where
+  the others are in relation to it. The callee saves no register, so the
+  register allocator has every value that's needed afterwards in a stack
+  slot already, and the `JITFrame` stack map points at those; only values
+  that nothing uses afterwards cost a store. This relies on LLVM's
+  `use-registers-for-deopt-values` and `restrict-statepoint-remat` options,
+  which the library turns on.
 - Heap objects that the code refers to are loaded from the oopmap, slots that
   the GC marks and updates through the ISEQ's payload.
 
