@@ -58,7 +58,7 @@ llvm_update_compile_flags(zjit-opt)
 target_link_libraries(zjit-opt PRIVATE MLIR LLVM)
 
 # The same passes as a shared library that ZJIT loads with --zjit-mlir.
-add_library(zjit-mlir SHARED lib/InProcess.cpp ${ZJIT_MLIR_SOURCES})
+add_library(zjit-mlir SHARED lib/InProcess.cpp lib/Codegen.cpp ${ZJIT_MLIR_SOURCES})
 add_dependencies(zjit-mlir ZJITIncGen ZJITLatticeGen)
 llvm_update_compile_flags(zjit-mlir)
 target_link_libraries(zjit-mlir PRIVATE MLIR LLVM)
