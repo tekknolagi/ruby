@@ -99,11 +99,8 @@ zjit_cg_value zjit_cg_call(zjit_cg_function *function, zjit_cg_value callee,
                            const zjit_cg_value *args, int num_args);
 /// Call the generated function at address `callee`, which was made with
 /// zjit_cg_set_jit_cc().
-/// It gives back three values in registers besides its result, which go in
-/// `pinned`: see zjit_cg_ret_jit().
 zjit_cg_value zjit_cg_call_jit(zjit_cg_function *function, zjit_cg_value callee,
-                               const zjit_cg_value *args, int num_args,
-                               zjit_cg_value *pinned);
+                               const zjit_cg_value *args, int num_args);
 /// Like zjit_cg_call_jit(), but the call instruction has no target yet. It is
 /// `num_bytes` of room for a direct call, which ends where the stack map
 /// record `id` says. The record's locations are three constants, the frame
@@ -114,13 +111,11 @@ zjit_cg_value zjit_cg_call_jit_patchable(zjit_cg_function *function, int64_t id,
                                          const zjit_cg_value *args,
                                          int num_args,
                                          const zjit_cg_value *live,
-                                         int num_live,
-                                         zjit_cg_value *pinned);
+                                         int num_live);
 /// The address that the function returns to.
 zjit_cg_value zjit_cg_return_address(zjit_cg_function *function);
 /// Give the function the calling convention of generated code, in which no
-/// register survives a call, instead of C's, and which zjit_cg_ret_jit()
-/// returns from. Call it before anything else. Generated functions call each
+/// register survives a call, instead of C's. Generated functions call each
 /// other a lot and return early a lot, and this way they don't save registers
 /// for their callers on the way in.
 void zjit_cg_set_jit_cc(zjit_cg_function *function);
@@ -160,13 +155,6 @@ void zjit_cg_switch(zjit_cg_function *function, zjit_cg_value value,
                     zjit_cg_block otherwise, const zjit_cg_block *cases,
                     int num_cases);
 void zjit_cg_ret(zjit_cg_function *function, zjit_cg_value value);
-/// Return from a function made with zjit_cg_set_jit_cc(). No register
-/// survives a call to one, so it hands the three `pinned` values back to its
-/// caller in registers, next to its result: the caller needs them right away,
-/// and would have to keep them on the stack otherwise. `pinned` is null when
-/// the caller isn't going to look at them.
-void zjit_cg_ret_jit(zjit_cg_function *function, zjit_cg_value value,
-                     const zjit_cg_value *pinned);
 /// Trap; end the block.
 void zjit_cg_abort(zjit_cg_function *function);
 /// Stop in a debugger, then carry on.

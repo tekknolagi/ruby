@@ -97,9 +97,9 @@ cg_library! {
     load = c"zjit_cg_load": fn(f: *mut CgFunction, base: CgValue, disp: i64, bits: c_int, sign_extend: c_int) -> CgValue;
     store = c"zjit_cg_store": fn(f: *mut CgFunction, base: CgValue, disp: i64, bits: c_int, value: CgValue);
     call = c"zjit_cg_call": fn(f: *mut CgFunction, callee: CgValue, args: *const CgValue, num_args: c_int) -> CgValue;
-    call_jit = c"zjit_cg_call_jit": fn(f: *mut CgFunction, callee: CgValue, args: *const CgValue, num_args: c_int, pinned: *mut CgValue) -> CgValue;
+    call_jit = c"zjit_cg_call_jit": fn(f: *mut CgFunction, callee: CgValue, args: *const CgValue, num_args: c_int) -> CgValue;
     set_jit_cc = c"zjit_cg_set_jit_cc": fn(f: *mut CgFunction);
-    call_jit_patchable = c"zjit_cg_call_jit_patchable": fn(f: *mut CgFunction, id: i64, num_bytes: c_int, args: *const CgValue, num_args: c_int, live: *const CgValue, num_live: c_int, pinned: *mut CgValue) -> CgValue;
+    call_jit_patchable = c"zjit_cg_call_jit_patchable": fn(f: *mut CgFunction, id: i64, num_bytes: c_int, args: *const CgValue, num_args: c_int, live: *const CgValue, num_live: c_int) -> CgValue;
     return_address = c"zjit_cg_return_address": fn(f: *mut CgFunction) -> CgValue;
     var_new = c"zjit_cg_var_new": fn(f: *mut CgFunction) -> CgVar;
     var_get = c"zjit_cg_var_get": fn(f: *mut CgFunction, var: CgVar) -> CgValue;
@@ -113,11 +113,10 @@ cg_library! {
     cond_br = c"zjit_cg_cond_br": fn(f: *mut CgFunction, cond: CgValue, if_true: CgBlock, true_args: *const CgValue, num_true_args: c_int, if_false: CgBlock, false_args: *const CgValue, num_false_args: c_int);
     switch = c"zjit_cg_switch": fn(f: *mut CgFunction, value: CgValue, otherwise: CgBlock, cases: *const CgBlock, num_cases: c_int);
     ret = c"zjit_cg_ret": fn(f: *mut CgFunction, value: CgValue);
-    ret_jit = c"zjit_cg_ret_jit": fn(f: *mut CgFunction, value: CgValue, pinned: *const CgValue);
     abort = c"zjit_cg_abort": fn(f: *mut CgFunction);
     breakpoint = c"zjit_cg_breakpoint": fn(f: *mut CgFunction);
     patchpoint = c"zjit_cg_patchpoint": fn(f: *mut CgFunction, id: i64, num_bytes: c_int, target: i64, live: *const CgValue, num_live: c_int);
-    patchpoint_value = c"zjit_cg_patchpoint_value": fn(f: *mut CgFunction, id: i64, num_bytes: c_int, target: i64, live: *const CgValue, num_live: c_int, pinned: *mut CgValue) -> CgValue;
+    patchpoint_value = c"zjit_cg_patchpoint_value": fn(f: *mut CgFunction, id: i64, num_bytes: c_int, target: i64, live: *const CgValue, num_live: c_int) -> CgValue;
     stackmap = c"zjit_cg_stackmap": fn(f: *mut CgFunction, id: i64, live: *const CgValue, num_live: c_int);
     compile = c"zjit_cg_compile": fn(f: *mut CgFunction, scratch_slots: c_int, opt_level: c_int, arena: *mut u8, arena_size: usize, code: *mut CgCode) -> c_int;
     keep_dumps = c"zjit_cg_keep_dumps": fn(f: *mut CgFunction);

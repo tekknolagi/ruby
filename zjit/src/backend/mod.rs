@@ -374,9 +374,7 @@ pub struct Assembler {
     f: *mut CgFunction,
     blocks: Vec<BlockInfo>,
     current: usize,
-    /// Whether the function has the calling convention of generated code
-    jit: bool,
-    ec_var: CgVar,
+    ec: CgValue,
     cfp_var: CgVar,
     sp_var: CgVar,
     frame_base: CgValue,
@@ -414,23 +412,17 @@ impl Assembler {
     /// The current block is the one the function starts at. The function has the calling
     /// convention of generated code: [Assembler::jit_call_opnd] and [exit::zjit_enter] call it.
     pub fn new(num_args: usize, fixed_frame_slots: usize) -> Self {
-        Self::new_with_cc(num_args, fixed_frame_slots, true)
+        let asm = Self::new_c(num_args, fixed_frame_slots);
+        unsafe { (asm.lib.set_jit_cc)(asm.f) };
+        asm
     }
 
     /// Like [Assembler::new], but the function has the C calling convention
     pub fn new_c(num_args: usize, fixed_frame_slots: usize) -> Self {
-        Self::new_with_cc(num_args, fixed_frame_slots, false)
-    }
-
-    fn new_with_cc(num_args: usize, fixed_frame_slots: usize, jit: bool) -> Self {
         let lib = CgLibrary::get();
         let f = unsafe { (lib.function_new)(c"zjit_fn".as_ptr(), (NUM_FIXED_PARAMS + num_args) as c_int, fixed_frame_slots as c_int) };
         unsafe {
-            if jit {
-                (lib.set_jit_cc)(f);
-            }
-            let ec_var = (lib.var_new)(f);
-            (lib.var_set)(f, ec_var, (lib.param)(f, 0));
+            let ec = (lib.param)(f, 0);
             let cfp_var = (lib.var_new)(f);
             (lib.var_set)(f, cfp_var, (lib.param)(f, 1));
             let sp_var = (lib.var_new)(f);
@@ -441,8 +433,7 @@ impl Assembler {
                 f,
                 blocks: vec![BlockInfo { hir_block_id: hir::BlockId(0), rpo_index: 0, terminated: false }],
                 current: 0,
-                jit,
-                ec_var,
+                ec,
                 cfp_var,
                 sp_var,
                 frame_base,
@@ -564,7 +555,7 @@ impl Assembler {
     fn reg(&mut self, reg: Reg) -> CgValue {
         let f = self.open();
         match reg {
-            Reg::Ec => unsafe { (self.lib.var_get)(f, self.ec_var) },
+            Reg::Ec => self.ec,
             Reg::Cfp => unsafe { (self.lib.var_get)(f, self.cfp_var) },
             Reg::Sp => unsafe { (self.lib.var_get)(f, self.sp_var) },
             Reg::NativeBase => self.frame_base,
@@ -905,14 +896,7 @@ impl Assembler {
     pub fn cret(&mut self, opnd: Opnd) {
         let value = self.val(opnd);
         let f = self.open();
-        if self.jit {
-            // The caller gets these back in registers, as no register survives the call:
-            // EC, the caller's CFP now that the frame is popped, and this function's SP
-            let pinned = [self.reg(Reg::Ec), self.reg(Reg::Cfp), self.reg(Reg::Sp)];
-            unsafe { (self.lib.ret_jit)(f, value, pinned.as_ptr()) };
-        } else {
-            unsafe { (self.lib.ret)(f, value) };
-        }
+        unsafe { (self.lib.ret)(f, value) };
         self.terminate();
     }
 
@@ -947,28 +931,14 @@ impl Assembler {
             unsafe { (self.lib.store)(f, sp, (stack_size * SIZEOF_VALUE) as i64, 64, canary) };
         }
         self.num_calls += 1;
-        let idx = if jit {
-            let mut pinned = [0; 3];
-            let idx = unsafe { (self.lib.call_jit)(f, callee, args.as_ptr(), args.len() as c_int, pinned.as_mut_ptr()) };
-            self.set_pinned(pinned);
-            idx
-        } else {
-            unsafe { (self.lib.call)(f, callee, args.as_ptr(), args.len() as c_int) }
-        };
+        let call = if jit { self.lib.call_jit } else { self.lib.call };
+        let idx = unsafe { call(f, callee, args.as_ptr(), args.len() as c_int) };
         if let Some(stack_size) = canary {
             let sp = self.reg(Reg::Sp);
             let zero = self.constant(0);
             unsafe { (self.lib.store)(f, sp, (stack_size * SIZEOF_VALUE) as i64, 64, zero) };
         }
         Opnd::VReg { idx, num_bits: 64 }
-    }
-
-    /// Generated code returns EC, the caller's CFP, and the SP that it was called with, in registers.
-    /// Take them from there instead of keeping them on the stack over the call.
-    fn set_pinned(&mut self, pinned: [CgValue; 3]) {
-        for (var, value) in [self.ec_var, self.cfp_var, self.sp_var].into_iter().zip(pinned) {
-            unsafe { (self.lib.var_set)(self.f, var, value) };
-        }
     }
 
     /// Call a C function
@@ -1007,12 +977,10 @@ impl Assembler {
         self.num_patchable_calls += 1;
         self.num_calls += 1;
         self.frame_maps.push(frame_map);
-        let mut pinned = [0; 3];
         let idx = unsafe {
             (self.lib.call_jit_patchable)(f, (CALL_ID_BASE + index as u64) as i64, PATCH_POINT_BYTES as c_int,
-                args.as_ptr(), args.len() as c_int, live.as_ptr(), live.len() as c_int, pinned.as_mut_ptr())
+                args.as_ptr(), args.len() as c_int, live.as_ptr(), live.len() as c_int)
         };
-        self.set_pinned(pinned);
         (Opnd::VReg { idx, num_bits: 64 }, index)
     }
 
@@ -1104,12 +1072,7 @@ impl Assembler {
             let live = [(self.lib.constant)(self.f, 0)];
             (self.lib.stackmap)(self.f, 0, live.as_ptr(), 1);
             let result = (self.lib.constant)(self.f, Qundef.as_i64());
-            if self.jit {
-                // The caller returns Qundef too, without looking at the rest
-                (self.lib.ret_jit)(self.f, result, std::ptr::null());
-            } else {
-                (self.lib.ret)(self.f, result);
-            }
+            (self.lib.ret)(self.f, result);
         }
         self.blocks[block.0].terminated = true;
         self.restore_block(saved);
@@ -1161,7 +1124,7 @@ impl Assembler {
     /// Emit the call that the exit handler recognizes for a site, or leave room for it
     fn emit_site(&mut self, site: usize, call: bool) {
         let f = self.f;
-        let mut live = vec![self.reg(Reg::Ec), self.reg(Reg::Cfp), self.reg(Reg::Sp), self.frame_base];
+        let mut live = vec![self.ec, self.reg(Reg::Cfp), self.reg(Reg::Sp), self.frame_base];
         live.extend(self.sites[site].lives.iter());
         let (target, num_bytes) = if call { (exit::exit_thunk_addr() as i64, EXIT_CALL_BYTES) } else { (0, PATCH_POINT_BYTES) };
         unsafe { (self.lib.patchpoint)(f, site as i64 + 1, num_bytes as c_int, target, live.as_ptr(), live.len() as c_int) };

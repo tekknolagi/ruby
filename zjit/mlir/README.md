@@ -74,17 +74,12 @@ for the address that ZJIT is going to put it at. ZJIT finds the library at
 `ZJIT_LLVM_PASSES` the LLVM IR passes that run before instruction selection
 (`early-cse,instcombine` by default, empty for none).
 
-- A compiled function is `{i64 × 4} fn(ec, cfp, sp, selector, args...)`. `selector`
+- A compiled function is `i64 fn(ec, cfp, sp, selector, args...)`. `selector`
   picks the entry: 0 for the interpreter's, `n + 1` for the JIT-to-JIT entry
   that has `n` optional parameters filled in.
 - Compiled functions use LLVM's `preserve_none` calling convention, so they
   save no registers for their callers. The interpreter calls them through
   `zjit_enter`, which saves what C expects to survive a call.
-- LLVM can't pin a value to a register across calls, so a compiled function
-  returns `{result, ec, cfp, sp}`: EC, the caller's CFP (its own frame is
-  popped), and the SP it was called with come back in registers next to the
-  result, and the caller carries on with those instead of reloading its own
-  from the stack. A function that returns `Qundef` leaves the three unset.
 - A side exit is an `llvm.experimental.patchpoint` that calls
   `zjit_exit_thunk`. The handler behind it looks the call up by its return
   address, copies the values that the interpreter needs from where LLVM's
