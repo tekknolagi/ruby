@@ -219,6 +219,27 @@ struct zjit_cg_function {
   bool keepDumps = false;
   bool jitCC = false;
   int callPatchBytes = 0;
+  Operation *funcOp = nullptr;
+  int numParams = 0;
+  /// What generated code returns: the result, and then the three values that
+  /// its caller wants back in registers
+  Type jitReturn;
+
+  /// The result of a call to generated code, and the three values after it
+  zjit_cg_value jitResults(Value aggregate, zjit_cg_value *pinned) {
+    for (int64_t i = 1; i < 4; i++)
+      pinned[i - 1] = define(LLVM::ExtractValueOp::create(builder, loc, aggregate, ArrayRef<int64_t>{i}));
+    return define(LLVM::ExtractValueOp::create(builder, loc, aggregate, ArrayRef<int64_t>{0}));
+  }
+  Type jitFunctionType(int numArgs) {
+    SmallVector<Type> paramTypes(numArgs, i64);
+    return LLVM::LLVMFunctionType::get(jitReturnType(), paramTypes);
+  }
+  Type jitReturnType() {
+    if (!jitReturn)
+      jitReturn = LLVM::LLVMStructType::getLiteral(&ctx, {i64, i64, i64, i64});
+    return jitReturn;
+  }
   std::vector<uint8_t> stackMaps;
   std::vector<uint8_t> staged;
 
@@ -232,6 +253,8 @@ struct zjit_cg_function {
     builder.setInsertionPointToEnd(module->getBody());
     SmallVector<Type> paramTypes(numParams, i64);
     auto func = LLVM::LLVMFuncOp::create(builder, loc, this->name, LLVM::LLVMFunctionType::get(i64, paramTypes));
+    funcOp = func;
+    this->numParams = numParams;
     Block *entry = func.addEntryBlock(builder);
     blocks.push_back(entry);
     builder.setInsertionPointToEnd(entry);
@@ -440,8 +463,7 @@ int zjit_cg_function::compile(int scratchSlots, int optLevel, uint8_t *arena,
                 llvm::PointerType::getUnqual(llvmContext))),
         args, llvm::ArrayRef<llvm::Value *>(deopt), {});
     statepoint->setCallingConv(llvm::CallingConv::PreserveNone);
-    llvm::Value *result = irBuilder.CreateGCResult(
-        statepoint, llvm::Type::getInt64Ty(llvmContext));
+    llvm::Value *result = irBuilder.CreateGCResult(statepoint, call->getType());
     call->replaceAllUsesWith(result);
     call->eraseFromParent();
     marker->eraseFromParent();
@@ -716,16 +738,16 @@ zjit_cg_value zjit_cg_call(zjit_cg_function *f, zjit_cg_value callee,
 }
 
 zjit_cg_value zjit_cg_call_jit(zjit_cg_function *f, zjit_cg_value callee,
-                               const zjit_cg_value *args, int num_args) {
+                               const zjit_cg_value *args, int num_args,
+                               zjit_cg_value *pinned) {
   SmallVector<Value> operands;
   operands.push_back(
       LLVM::IntToPtrOp::create(f->builder, f->loc, f->ptr, f->value(callee)));
   for (int i = 0; i < num_args; i++)
     operands.push_back(f->value(args[i]));
-  SmallVector<Type> paramTypes(num_args, f->i64);
-  auto call = LLVM::CallOp::create(f->builder, f->loc, LLVM::LLVMFunctionType::get(f->i64, paramTypes), operands);
+  auto call = LLVM::CallOp::create(f->builder, f->loc, llvm::cast<LLVM::LLVMFunctionType>(f->jitFunctionType(num_args)), operands);
   call.setCConv(LLVM::cconv::CConv::Tail);
-  return f->define(call.getResult());
+  return f->jitResults(call.getResult(), pinned);
 }
 
 zjit_cg_value zjit_cg_call_jit_patchable(zjit_cg_function *f, int64_t id,
@@ -733,7 +755,8 @@ zjit_cg_value zjit_cg_call_jit_patchable(zjit_cg_function *f, int64_t id,
                                          const zjit_cg_value *args,
                                          int num_args,
                                          const zjit_cg_value *live,
-                                         int num_live) {
+                                         int num_live,
+                                         zjit_cg_value *pinned) {
   OpBuilder &b = f->builder;
   // The frame map, which compile() makes part of the call
   SmallVector<Value> mapOperands;
@@ -751,11 +774,10 @@ zjit_cg_value zjit_cg_call_jit_patchable(zjit_cg_function *f, int64_t id,
   for (int i = 0; i < num_args; i++)
     operands.push_back(f->value(args[i]));
   LLVM::CallIntrinsicOp::create(b, f->loc, b.getStringAttr("llvm.experimental.stackmap"), mapOperands);
-  SmallVector<Type> paramTypes(num_args, f->i64);
-  auto call = LLVM::CallOp::create(b, f->loc, LLVM::LLVMFunctionType::get(f->i64, paramTypes), operands);
+  auto call = LLVM::CallOp::create(b, f->loc, llvm::cast<LLVM::LLVMFunctionType>(f->jitFunctionType(num_args)), operands);
   call.setCConv(LLVM::cconv::CConv::SwiftTail);
   f->callPatchBytes = num_bytes;
-  return f->define(call.getResult());
+  return f->jitResults(call.getResult(), pinned);
 }
 
 zjit_cg_value zjit_cg_return_address(zjit_cg_function *f) {
@@ -765,7 +787,12 @@ zjit_cg_value zjit_cg_return_address(zjit_cg_function *f) {
   return f->define(LLVM::PtrToIntOp::create(b, f->loc, f->i64, address->getResult(0)));
 }
 
-void zjit_cg_set_jit_cc(zjit_cg_function *f) { f->jitCC = true; }
+void zjit_cg_set_jit_cc(zjit_cg_function *f) {
+  f->jitCC = true;
+  llvm::cast<LLVM::LLVMFuncOp>(f->funcOp)
+      .setFunctionType(
+          llvm::cast<LLVM::LLVMFunctionType>(f->jitFunctionType(f->numParams)));
+}
 
 int32_t zjit_cg_var_new(zjit_cg_function *f) {
   f->vars.push_back(f->alloca(1));
@@ -852,6 +879,17 @@ void zjit_cg_switch(zjit_cg_function *f, zjit_cg_value value,
 
 void zjit_cg_ret(zjit_cg_function *f, zjit_cg_value value) {
   LLVM::ReturnOp::create(f->builder, f->loc, f->value(value));
+}
+
+void zjit_cg_ret_jit(zjit_cg_function *f, zjit_cg_value value,
+                     const zjit_cg_value *pinned) {
+  OpBuilder &b = f->builder;
+  Value aggregate = LLVM::PoisonOp::create(b, f->loc, f->jitReturnType());
+  for (int64_t i = 0; i < (pinned ? 4 : 1); i++)
+    aggregate = LLVM::InsertValueOp::create(
+        b, f->loc, aggregate, f->value(i == 0 ? value : pinned[i - 1]),
+        b.getDenseI64ArrayAttr({i}));
+  LLVM::ReturnOp::create(b, f->loc, aggregate);
 }
 
 void zjit_cg_abort(zjit_cg_function *f) {

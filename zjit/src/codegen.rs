@@ -1877,12 +1877,10 @@ fn gen_send_iseq_direct(
     // Restore the C stack pointer on exit
     asm.je(Target::ExitRet);
 
-    asm_comment!(asm, "restore SP and CFP for the caller");
+    // The callee hands back EC, its SP, and the CFP that it popped its frame to: see cret()
+    asm_comment!(asm, "restore SP for the caller");
     let new_sp = asm.sub(SP, sp_offset.into());
     asm.mov(SP, new_sp);
-    // The callee popped its frame
-    let caller_cfp = asm.add(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
-    asm.mov(CFP, caller_cfp);
 
     ret
 }
@@ -2042,12 +2040,10 @@ fn gen_invoke_block_iseq_direct(
     asm.cmp(ret, Qundef.into());
     asm.je(Target::ExitRet);
 
-    asm_comment!(asm, "restore SP and CFP for the caller");
+    // The callee hands back EC, its SP, and the CFP that it popped its frame to: see cret()
+    asm_comment!(asm, "restore SP for the caller");
     let new_sp = asm.sub(SP, sp_offset.into());
     asm.mov(SP, new_sp);
-    // The callee popped its frame
-    let caller_cfp = asm.add(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
-    asm.mov(CFP, caller_cfp);
 
     ret
 }
