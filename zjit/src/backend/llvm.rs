@@ -97,6 +97,8 @@ cg_library! {
     load = c"zjit_cg_load": fn(f: *mut CgFunction, base: CgValue, disp: i64, bits: c_int, sign_extend: c_int) -> CgValue;
     store = c"zjit_cg_store": fn(f: *mut CgFunction, base: CgValue, disp: i64, bits: c_int, value: CgValue);
     call = c"zjit_cg_call": fn(f: *mut CgFunction, callee: CgValue, args: *const CgValue, num_args: c_int) -> CgValue;
+    call_jit = c"zjit_cg_call_jit": fn(f: *mut CgFunction, callee: CgValue, args: *const CgValue, num_args: c_int) -> CgValue;
+    set_jit_cc = c"zjit_cg_set_jit_cc": fn(f: *mut CgFunction);
     var_new = c"zjit_cg_var_new": fn(f: *mut CgFunction) -> CgVar;
     var_get = c"zjit_cg_var_get": fn(f: *mut CgFunction, var: CgVar) -> CgValue;
     var_set = c"zjit_cg_var_set": fn(f: *mut CgFunction, var: CgVar, value: CgValue);

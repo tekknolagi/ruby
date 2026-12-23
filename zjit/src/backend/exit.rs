@@ -122,6 +122,72 @@ pub unsafe extern "C" fn zjit_exit_thunk() {
     )
 }
 
+/// Call the generated function `func` with its first four arguments. Generated functions keep
+/// no register for their caller and take arguments in registers of their own, so this saves
+/// what C expects to survive a call and puts the arguments where LLVM's `preserve_none`
+/// convention has them.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn zjit_enter(ec: EcPtr, cfp: CfpPtr, sp: *mut VALUE, selector: usize, func: *const u8) -> VALUE {
+    core::arch::naked_asm!(
+        "stp x29, x30, [sp, #-176]!",
+        "mov x29, sp",
+        "stp x19, x20, [sp, #16]",
+        "stp x21, x22, [sp, #32]",
+        "stp x23, x24, [sp, #48]",
+        "stp x25, x26, [sp, #64]",
+        "stp x27, x28, [sp, #80]",
+        "stp d8, d9, [sp, #96]",
+        "stp d10, d11, [sp, #112]",
+        "stp d12, d13, [sp, #128]",
+        "stp d14, d15, [sp, #144]",
+        "mov x20, x0",
+        "mov x21, x1",
+        "mov x22, x2",
+        "mov x23, x3",
+        "blr x4",
+        "ldp x19, x20, [sp, #16]",
+        "ldp x21, x22, [sp, #32]",
+        "ldp x23, x24, [sp, #48]",
+        "ldp x25, x26, [sp, #64]",
+        "ldp x27, x28, [sp, #80]",
+        "ldp d8, d9, [sp, #96]",
+        "ldp d10, d11, [sp, #112]",
+        "ldp d12, d13, [sp, #128]",
+        "ldp d14, d15, [sp, #144]",
+        "ldp x29, x30, [sp], #176",
+        "ret",
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn zjit_enter(ec: EcPtr, cfp: CfpPtr, sp: *mut VALUE, selector: usize, func: *const u8) -> VALUE {
+    core::arch::naked_asm!(
+        "push rbp",
+        "mov rbp, rsp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "sub rsp, 8",
+        "mov r12, rdi",
+        "mov r13, rsi",
+        "mov r14, rdx",
+        "mov r15, rcx",
+        "call r8",
+        "add rsp, 8",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+    )
+}
+
 /// The address of [zjit_exit_thunk]
 pub fn exit_thunk_addr() -> usize {
     zjit_exit_thunk as *const () as usize

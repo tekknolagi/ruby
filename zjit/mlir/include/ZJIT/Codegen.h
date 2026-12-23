@@ -97,6 +97,15 @@ void zjit_cg_store(zjit_cg_function *function, zjit_cg_value base, int64_t disp,
 /// Call the C function at address `callee`: `i64 callee(i64 × num_args)`.
 zjit_cg_value zjit_cg_call(zjit_cg_function *function, zjit_cg_value callee,
                            const zjit_cg_value *args, int num_args);
+/// Call the generated function at address `callee`, which was made with
+/// zjit_cg_set_jit_cc().
+zjit_cg_value zjit_cg_call_jit(zjit_cg_function *function, zjit_cg_value callee,
+                               const zjit_cg_value *args, int num_args);
+/// Give the function the calling convention of generated code, in which no
+/// register survives a call, instead of C's. Generated functions call each
+/// other a lot and return early a lot, and this way they don't save registers
+/// for their callers on the way in.
+void zjit_cg_set_jit_cc(zjit_cg_function *function);
 
 /// A mutable variable, for the few things that are assigned more than once.
 /// LLVM turns it back into SSA values.

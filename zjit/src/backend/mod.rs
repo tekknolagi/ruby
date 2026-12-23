@@ -397,8 +397,16 @@ impl Drop for Assembler {
 impl Assembler {
     /// Start a function that takes ec, cfp, sp, the index of the entry to run, and `num_args`
     /// arguments. The first `fixed_frame_slots` slots of the frame area are the caller's to use.
-    /// The current block is the one the function starts at.
+    /// The current block is the one the function starts at. The function has the calling
+    /// convention of generated code: [Assembler::jit_call_opnd] and [exit::zjit_enter] call it.
     pub fn new(num_args: usize, fixed_frame_slots: usize) -> Self {
+        let asm = Self::new_c(num_args, fixed_frame_slots);
+        unsafe { (asm.lib.set_jit_cc)(asm.f) };
+        asm
+    }
+
+    /// Like [Assembler::new], but the function has the C calling convention
+    pub fn new_c(num_args: usize, fixed_frame_slots: usize) -> Self {
         let lib = CgLibrary::get();
         let f = unsafe { (lib.function_new)(c"zjit_fn".as_ptr(), (NUM_FIXED_PARAMS + num_args) as c_int, fixed_frame_slots as c_int) };
         unsafe {
@@ -885,7 +893,7 @@ impl Assembler {
         self.leaf_ccall_stack_size = Some(stack_size);
     }
 
-    fn call_value(&mut self, callee: CgValue, opnds: Vec<Opnd>) -> Opnd {
+    fn call_value(&mut self, callee: CgValue, opnds: Vec<Opnd>, jit: bool) -> Opnd {
         let args = self.vals(&opnds);
         let f = self.open();
         let canary = self.leaf_ccall_stack_size.take().filter(|_| cfg!(feature = "runtime_checks"));
@@ -895,7 +903,8 @@ impl Assembler {
             unsafe { (self.lib.store)(f, sp, (stack_size * SIZEOF_VALUE) as i64, 64, canary) };
         }
         self.num_calls += 1;
-        let idx = unsafe { (self.lib.call)(f, callee, args.as_ptr(), args.len() as c_int) };
+        let call = if jit { self.lib.call_jit } else { self.lib.call };
+        let idx = unsafe { call(f, callee, args.as_ptr(), args.len() as c_int) };
         if let Some(stack_size) = canary {
             let sp = self.reg(Reg::Sp);
             let zero = self.constant(0);
@@ -907,13 +916,19 @@ impl Assembler {
     /// Call a C function
     pub fn ccall(&mut self, fptr: *const u8, opnds: Vec<Opnd>) -> Opnd {
         let callee = self.constant(fptr as i64);
-        self.call_value(callee, opnds)
+        self.call_value(callee, opnds, false)
     }
 
-    /// Call the function whose address is `callee`
+    /// Call the C function whose address is `callee`
     pub fn ccall_opnd(&mut self, callee: Opnd, opnds: Vec<Opnd>) -> Opnd {
         let callee = self.val(callee);
-        self.call_value(callee, opnds)
+        self.call_value(callee, opnds, false)
+    }
+
+    /// Call the generated function whose address is `callee`
+    pub fn jit_call_opnd(&mut self, callee: Opnd, opnds: Vec<Opnd>) -> Opnd {
+        let callee = self.val(callee);
+        self.call_value(callee, opnds, true)
     }
 
     pub fn count_call_to(&mut self, fn_name: &str) {

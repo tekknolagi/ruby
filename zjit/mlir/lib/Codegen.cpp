@@ -193,6 +193,7 @@ struct zjit_cg_function {
   std::string error;
   std::string dumpText, llvmText, asmText;
   bool keepDumps = false;
+  bool jitCC = false;
   std::vector<uint8_t> stackMaps;
   std::vector<uint8_t> staged;
 
@@ -337,6 +338,16 @@ int zjit_cg_function::compile(int scratchSlots, int optLevel, uint8_t *arena,
   // The exit thunk reads values off the frame, and profilers walk it
   function->addFnAttr("frame-pointer", "all");
   function->addFnAttr(llvm::Attribute::NoUnwind);
+
+  // The LLVM dialect has no name for the calling convention of generated code,
+  // so calls to generated code say tailcc up to here
+  if (jitCC)
+    function->setCallingConv(llvm::CallingConv::PreserveNone);
+  for (llvm::BasicBlock &block : *function)
+    for (llvm::Instruction &inst : block)
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
+        if (call->getCallingConv() == llvm::CallingConv::Tail)
+          call->setCallingConv(llvm::CallingConv::PreserveNone);
 
   // Variables become SSA values
   {
@@ -572,6 +583,21 @@ zjit_cg_value zjit_cg_call(zjit_cg_function *f, zjit_cg_value callee,
   auto call = LLVM::CallOp::create(f->builder, f->loc, LLVM::LLVMFunctionType::get(f->i64, paramTypes), operands);
   return f->define(call.getResult());
 }
+
+zjit_cg_value zjit_cg_call_jit(zjit_cg_function *f, zjit_cg_value callee,
+                               const zjit_cg_value *args, int num_args) {
+  SmallVector<Value> operands;
+  operands.push_back(
+      LLVM::IntToPtrOp::create(f->builder, f->loc, f->ptr, f->value(callee)));
+  for (int i = 0; i < num_args; i++)
+    operands.push_back(f->value(args[i]));
+  SmallVector<Type> paramTypes(num_args, f->i64);
+  auto call = LLVM::CallOp::create(f->builder, f->loc, LLVM::LLVMFunctionType::get(f->i64, paramTypes), operands);
+  call.setCConv(LLVM::cconv::CConv::Tail);
+  return f->define(call.getResult());
+}
+
+void zjit_cg_set_jit_cc(zjit_cg_function *f) { f->jitCC = true; }
 
 int32_t zjit_cg_var_new(zjit_cg_function *f) {
   f->vars.push_back(f->alloca(1));

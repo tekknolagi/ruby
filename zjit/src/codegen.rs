@@ -4150,15 +4150,14 @@ fn gen_iseq_call(asm: &mut Assembler, iseq_call: &IseqCallRef, c_args: Vec<Opnd>
     let code = asm.new_block_param(64);
     let mut args = vec![EC, CFP, SP, jit_entry_selector(iseq_call.jit_entry_idx)];
     args.extend(c_args);
-    asm.ccall_opnd(code, args)
+    asm.jit_call_opnd(code, args)
 }
 
 /// What the interpreter calls to run compiled code: `func` is what
 /// rb_zjit_iseq_gen_entry_point() returned for the ISEQ of `cfp`.
 pub extern "C" fn zjit_entry(ec: EcPtr, cfp: CfpPtr, func: *const u8) -> VALUE {
-    let func: extern "C" fn(EcPtr, CfpPtr, *mut VALUE, usize) -> VALUE = unsafe { std::mem::transmute(func) };
     // Run the interpreter entry
-    func(ec, cfp, unsafe { (*cfp).sp }, 0)
+    unsafe { crate::backend::exit::zjit_enter(ec, cfp, (*cfp).sp, 0, func) }
 }
 
 /// Reserve native stack space and write operands into it.
@@ -4310,7 +4309,8 @@ fn gen_compile_error_counter(cb: &mut CodeBlock, compile_error: &CompileError) -
 
 /// Generate a JIT entry that just increments side_exit_count and exit_exception_handler and exits
 fn gen_exception_handler_counter(cb: &mut CodeBlock) -> Result<CodePtr, CompileError> {
-    let mut asm = Assembler::new(0, 0);
+    // The interpreter calls this one itself
+    let mut asm = Assembler::new_c(0, 0);
     gen_count_side_exit(&mut asm);
     gen_incr_exit_counter(&mut asm, Counter::exit_exception_handler);
     asm.cret(Qundef.into());
