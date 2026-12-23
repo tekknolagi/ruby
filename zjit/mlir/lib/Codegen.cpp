@@ -11,6 +11,8 @@
 #include "llvm/ExecutionEngine/RTDyldMemoryManager.h"
 #include "llvm/ExecutionEngine/RuntimeDyld.h"
 #include "llvm/IR/BuiltinGCs.h"
+#include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
@@ -78,12 +80,18 @@ llvm::TargetMachine *targetMachine(int optLevel, std::string &error) {
     llvm::linkAllBuiltinGCs();
     // Frame map values go to a call in registers, like any other operand. The
     // register allocator points the map at the stack slot of a value that it
-    // spills over the call, and FixupStatepointCallerSaved spills the others.
+    // spills over the call, and spills the others there.
     // Without this, instruction selection stores every value at every call.
+    // A value in a register at such a call counts as needed after it, and the
+    // call saves no register, so the allocator has to fold all of them into
+    // stack slots: it must not rematerialize one into a register instead.
     auto &options = llvm::cl::getRegisteredOptions();
-    auto option = options.find("use-registers-for-deopt-values");
-    if (option != options.end())
-      option->second->addOccurrence(1, option->first, "true");
+    for (const char *name :
+         {"use-registers-for-deopt-values", "restrict-statepoint-remat"}) {
+      auto option = options.find(name);
+      if (option != options.end())
+        option->second->addOccurrence(1, option->first, "true");
+    }
     return true;
   }();
   (void)initialized;
@@ -342,6 +350,20 @@ int zjit_cg_function::compile(int scratchSlots, int optLevel, uint8_t *arena,
     return 2;
 
   llvm::LLVMContext llvmContext;
+  // LLVM reports some failures, like running out of registers, and then
+  // carries on to emit code that must not be run
+  std::string diagnostics;
+  llvmContext.setDiagnosticHandlerCallBack(
+      [](const llvm::DiagnosticInfo *info, void *context) {
+        if (info->getSeverity() != llvm::DS_Error)
+          return;
+        auto *text = static_cast<std::string *>(context);
+        llvm::raw_string_ostream stream(*text);
+        llvm::DiagnosticPrinterRawOStream printer(stream);
+        info->print(printer);
+        stream << "; ";
+      },
+      &diagnostics);
   std::unique_ptr<llvm::Module> llvmModule =
       translateModuleToLLVMIR(*module, llvmContext, "zjit");
   if (!llvmModule)
@@ -493,6 +515,8 @@ int zjit_cg_function::compile(int scratchSlots, int optLevel, uint8_t *arena,
       return fail("LLVM cannot emit code for this machine");
     passes.run(*llvmModule);
   }
+  if (!diagnostics.empty())
+    return fail("LLVM: " + diagnostics);
 
   auto objectFile = llvm::object::ObjectFile::createObjectFile(
       llvm::MemoryBufferRef(StringRef(object.data(), object.size()), "zjit"));

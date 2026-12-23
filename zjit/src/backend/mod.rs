@@ -1311,6 +1311,11 @@ impl Assembler {
             let Some(locations) = locations else { continue };
             if let Err(error) = frame_map.write(locations, frame_slots) {
                 eprintln!("ZJIT: unusable frame map from LLVM: {error}");
+                if dump_disasm.is_some() {
+                    for what in [DUMP_LLVM, DUMP_ASM] {
+                        eprintln!("{}", unsafe { CStr::from_ptr((lib.dump)(f, what)) }.to_string_lossy());
+                    }
+                }
                 return Err(CompileError::CodegenFailure);
             }
         }
