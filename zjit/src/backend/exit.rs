@@ -19,11 +19,24 @@ use crate::options::get_option;
 use crate::payload::JITFrame;
 use crate::stats::{counter_ptr, exit_counter_ptr, exit_counter_ptr_for_opcode, Counter};
 
-/// The size of the code that calls [zjit_exit_thunk], which is also the room a `PatchPoint` reserves
+/// The size of the code that calls [zjit_exit_thunk] in a side exit
 #[cfg(target_arch = "aarch64")]
 pub const EXIT_CALL_BYTES: usize = 16;
 #[cfg(target_arch = "x86_64")]
 pub const EXIT_CALL_BYTES: usize = 13;
+
+/// The room that a `PatchPoint` reserves: enough for a call to the function's trampoline
+/// to [zjit_exit_thunk]. Functions run through many of these, so they are as small as can be.
+#[cfg(target_arch = "aarch64")]
+pub const PATCH_POINT_BYTES: usize = 4;
+#[cfg(target_arch = "x86_64")]
+pub const PATCH_POINT_BYTES: usize = 5;
+
+/// The size of a trampoline to [zjit_exit_thunk]
+#[cfg(target_arch = "aarch64")]
+pub const TRAMPOLINE_BYTES: usize = 16;
+#[cfg(target_arch = "x86_64")]
+pub const TRAMPOLINE_BYTES: usize = 14;
 
 /// Index of the return address into generated code among what the thunk saves
 #[cfg(target_arch = "aarch64")]
@@ -114,35 +127,60 @@ pub fn exit_thunk_addr() -> usize {
     zjit_exit_thunk as *const () as usize
 }
 
-/// The machine code that calls [zjit_exit_thunk], as LLVM writes it for a patchpoint
-pub fn exit_call_bytes() -> [u8; EXIT_CALL_BYTES] {
+/// The machine code of a trampoline: a jump to [zjit_exit_thunk] from anywhere, which leaves the
+/// return address of the call to the trampoline in place.
+pub fn trampoline_bytes() -> [u8; TRAMPOLINE_BYTES] {
     let target = exit_thunk_addr() as u64;
+    let mut bytes = [0; TRAMPOLINE_BYTES];
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(target >> 48 == 0, "the exit thunk should be within 48 bits");
-        let insns: [u32; 4] = [
-            0xD2800010 | (((target & 0xffff) as u32) << 5),          // movz x16, #imm
-            0xF2A00010 | ((((target >> 16) & 0xffff) as u32) << 5),  // movk x16, #imm, lsl #16
-            0xF2C00010 | ((((target >> 32) & 0xffff) as u32) << 5),  // movk x16, #imm, lsl #32
-            0xD63F0200,                                              // blr x16
-        ];
-        let mut bytes = [0; EXIT_CALL_BYTES];
-        for (idx, insn) in insns.iter().enumerate() {
-            bytes[idx * 4..idx * 4 + 4].copy_from_slice(&insn.to_le_bytes());
-        }
-        bytes
+        bytes[0..4].copy_from_slice(&0x58000050u32.to_le_bytes()); // ldr x16, #8
+        bytes[4..8].copy_from_slice(&0xD61F0200u32.to_le_bytes()); // br x16
+        bytes[8..16].copy_from_slice(&target.to_le_bytes());
     }
     #[cfg(target_arch = "x86_64")]
     {
-        let mut bytes = [0; EXIT_CALL_BYTES];
-        bytes[0] = 0x49; // movabs r11, imm64
-        bytes[1] = 0xBB;
-        bytes[2..10].copy_from_slice(&target.to_le_bytes());
-        bytes[10] = 0x41; // call r11
-        bytes[11] = 0xFF;
-        bytes[12] = 0xD3;
+        bytes[0..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip + 0]
+        bytes[6..14].copy_from_slice(&target.to_le_bytes());
+    }
+    bytes
+}
+
+/// The machine code that calls the trampoline at `trampoline` from a patch point at `patch_point`
+pub fn patch_point_call_bytes(patch_point: usize, trampoline: usize) -> [u8; PATCH_POINT_BYTES] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let offset = trampoline as i64 - patch_point as i64;
+        assert!(offset % 4 == 0 && (-(1 << 27)..(1 << 27)).contains(&offset), "the trampoline should be within reach of the patch point");
+        (0x94000000u32 | ((offset >> 2) as u32 & 0x03ff_ffff)).to_le_bytes() // bl trampoline
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let offset = trampoline as i64 - (patch_point + PATCH_POINT_BYTES) as i64;
+        let offset = i32::try_from(offset).expect("the trampoline should be within reach of the patch point");
+        let mut bytes = [0; PATCH_POINT_BYTES];
+        bytes[0] = 0xE8; // call trampoline
+        bytes[1..5].copy_from_slice(&offset.to_le_bytes());
         bytes
     }
+}
+
+/// The trampolines in generated code, in address order. Each function that has patch points
+/// ends with one.
+static TRAMPOLINES: RwLock<Vec<usize>> = RwLock::new(Vec::new());
+
+/// Remember the trampoline that a function ends with
+pub fn register_trampoline(address: usize) {
+    let mut trampolines = TRAMPOLINES.write().unwrap();
+    let index = trampolines.partition_point(|&trampoline| trampoline < address);
+    trampolines.insert(index, address);
+}
+
+/// The trampoline of the function that the patch point at `patch_point` is in
+pub fn trampoline_for(patch_point: usize) -> usize {
+    let trampolines = TRAMPOLINES.read().unwrap();
+    let index = trampolines.partition_point(|&trampoline| trampoline < patch_point);
+    *trampolines.get(index).expect("a function with patch points ends with a trampoline")
 }
 
 /// Where a stack map says a value is
@@ -370,11 +408,11 @@ unsafe impl Sync for ExitSite {}
 /// Exit sites by the address that the call to the thunk returns to
 static EXIT_SITES: RwLock<Option<HashMap<usize, &'static ExitSite>>> = RwLock::new(None);
 
-/// Make [zjit_exit_handler] recognize the call at `call_addr`
-pub fn register_exit_site(call_addr: usize, site: ExitSite) {
+/// Make [zjit_exit_handler] recognize the call that returns to `return_addr`
+pub fn register_exit_site(return_addr: usize, site: ExitSite) {
     let site: &'static ExitSite = Box::leak(Box::new(site));
     let mut sites = EXIT_SITES.write().unwrap();
-    sites.get_or_insert_with(HashMap::new).insert(call_addr + EXIT_CALL_BYTES, site);
+    sites.get_or_insert_with(HashMap::new).insert(return_addr, site);
 }
 
 /// Called by [zjit_exit_thunk] with the registers as they were at the call to the thunk.

@@ -23,7 +23,7 @@ pub mod exit;
 pub mod llvm;
 
 pub use code_block::CodeBlock;
-use exit::{Capture, ExitSite, EXIT_CALL_BYTES};
+use exit::{Capture, ExitSite, EXIT_CALL_BYTES, PATCH_POINT_BYTES};
 use llvm::*;
 
 /// A basic block of the function being built
@@ -345,8 +345,8 @@ struct PendingSite {
     lives: Vec<CgValue>,
     /// For each `StackMapEntry::Opnd` of the exit that isn't an immediate, where its value comes from
     captures: Vec<Capture>,
-    /// The assumption, if this is a patch point
-    invariant: Option<Invariant>,
+    /// The assumptions, if this is a patch point
+    invariants: Vec<Invariant>,
 }
 
 /// The result of [Assembler::compile]
@@ -380,6 +380,10 @@ pub struct Assembler {
     exit_ret: Option<CgBlock>,
     sites: Vec<PendingSite>,
     exit_blocks: HashMap<(SideExit, Option<String>), CgBlock>,
+    /// The number of calls emitted so far, to tell if there's one between two patch points
+    num_calls: usize,
+    /// The block, `num_calls`, and site of the patch point emitted last
+    last_patch_point: Option<(usize, usize, usize)>,
     /// The size of the VM stack that the next C call must leave alone
     leaf_ccall_stack_size: Option<usize>,
 }
@@ -419,6 +423,8 @@ impl Assembler {
                 exit_ret: None,
                 sites: vec![],
                 exit_blocks: HashMap::new(),
+                num_calls: 0,
+                last_patch_point: None,
                 leaf_ccall_stack_size: None,
             }
         }
@@ -888,6 +894,7 @@ impl Assembler {
             let canary = self.constant(vm_stack_canary() as i64);
             unsafe { (self.lib.store)(f, sp, (stack_size * SIZEOF_VALUE) as i64, 64, canary) };
         }
+        self.num_calls += 1;
         let idx = unsafe { (self.lib.call)(f, callee, args.as_ptr(), args.len() as c_int) };
         if let Some(stack_size) = canary {
             let sp = self.reg(Reg::Sp);
@@ -1004,7 +1011,7 @@ impl Assembler {
         self.flags = flags;
     }
 
-    fn new_site(&mut self, target: SideExitTarget, invariant: Option<Invariant>) -> usize {
+    fn new_site(&mut self, target: SideExitTarget, invariants: Vec<Invariant>) -> usize {
         let SideExitTarget { exit, reason } = target;
         let (count_reason, trace) = Self::exit_instrumentation(reason);
         let mut lives: Vec<CgValue> = vec![];
@@ -1024,7 +1031,7 @@ impl Assembler {
                 _ => {}
             }
         }
-        self.sites.push(PendingSite { exit, reason, count_reason, trace, lives, captures, invariant });
+        self.sites.push(PendingSite { exit, reason, count_reason, trace, lives, captures, invariants });
         self.sites.len() - 1
     }
 
@@ -1043,8 +1050,8 @@ impl Assembler {
         let f = self.f;
         let mut live = vec![self.ec, self.reg(Reg::Cfp), self.reg(Reg::Sp), self.frame_base];
         live.extend(self.sites[site].lives.iter());
-        let target = if call { exit::exit_thunk_addr() as i64 } else { 0 };
-        unsafe { (self.lib.patchpoint)(f, site as i64 + 1, EXIT_CALL_BYTES as c_int, target, live.as_ptr(), live.len() as c_int) };
+        let (target, num_bytes) = if call { (exit::exit_thunk_addr() as i64, EXIT_CALL_BYTES) } else { (0, PATCH_POINT_BYTES) };
+        unsafe { (self.lib.patchpoint)(f, site as i64 + 1, num_bytes as c_int, target, live.as_ptr(), live.len() as c_int) };
     }
 
     /// The block that leaves the function through a side exit
@@ -1056,7 +1063,7 @@ impl Assembler {
             return block;
         }
         let exit_ret = self.exit_ret_block();
-        let site = self.new_site(target, None);
+        let site = self.new_site(target, vec![]);
         let saved = self.current;
         let block = self.new_block_here();
         self.set_current_block(block);
@@ -1075,10 +1082,21 @@ impl Assembler {
             unreachable!("a patch point needs a side exit");
         };
         self.open();
+        // Patch points for several assumptions often follow each other. When the function can't
+        // have called anything since the last one, which is the only way for an assumption to stop
+        // holding, and that one leaves for the same place in the interpreter, taking that exit is
+        // as good as taking one from here. It's counted by the reason of the first one.
+        if let Some((block, num_calls, site)) = self.last_patch_point {
+            if block == self.current && num_calls == self.num_calls && self.sites[site].exit == target.exit {
+                self.sites[site].invariants.push(invariant);
+                return;
+            }
+        }
         // The handler continues in this block
         self.exit_ret_block();
-        let site = self.new_site(*target, Some(invariant));
+        let site = self.new_site(*target, vec![invariant]);
         self.emit_site(site, false);
+        self.last_patch_point = Some((self.current, self.num_calls, site));
     }
 
     // ---- Compiling ----
@@ -1170,10 +1188,22 @@ impl Assembler {
         // Put the code in place
         let bytes = unsafe { std::slice::from_raw_parts(code.bytes, code.arena_used) };
         cb.write_bytes(bytes);
+        // Patch points call the exit thunk through a trampoline, which goes after the function
+        if self.sites.iter().any(|site| !site.invariants.is_empty()) {
+            while cb.get_write_ptr().raw_ptr(cb) as usize % 8 != 0 {
+                cb.write_bytes(&[0]);
+            }
+            let trampoline = cb.get_write_ptr().raw_ptr(cb) as usize;
+            cb.write_bytes(&exit::trampoline_bytes());
+            if !cb.has_dropped_bytes() {
+                exit::register_trampoline(trampoline);
+            }
+        }
+        let end_addr = cb.get_write_ptr().raw_ptr(cb) as usize;
         if cb.has_dropped_bytes() {
             return Err(CompileError::OutOfMemory);
         }
-        unsafe { rb_jit_icache_invalidate(start_addr as *mut _, (start_addr + code.arena_used) as *mut _) };
+        unsafe { rb_jit_icache_invalidate(start_addr as *mut _, end_addr as *mut _) };
         incr_counter_by(Counter::compiled_side_exit_count, self.exit_blocks.len() as u64);
 
         let entry_addr = code.entry as usize;
@@ -1222,7 +1252,8 @@ impl Assembler {
                 opnd => unreachable!("the ISEQ to recompile should be a constant: {opnd:?}"),
             });
             let (sources, wide) = exit::Source::pack(&captures, &record.locations);
-            exit::register_exit_site(call_addr, ExitSite {
+            let call_bytes = if site.invariants.is_empty() { EXIT_CALL_BYTES } else { PATCH_POINT_BYTES };
+            exit::register_exit_site(call_addr + call_bytes, ExitSite {
                 reason: site.reason,
                 count_reason: site.count_reason,
                 vm_stack_size: site.exit.vm_stack_size,
@@ -1238,7 +1269,7 @@ impl Assembler {
                 fixed: record.locations[..exit::EXIT_FIXED_LIVES].try_into().unwrap(),
                 resume: resume.expect("a function with exits has a place to continue at"),
             });
-            if let Some(invariant) = site.invariant {
+            for &invariant in site.invariants.iter() {
                 patch_points.push((invariant, start_ptr.add_bytes(call_addr - start_addr)));
             }
         }
@@ -1249,10 +1280,10 @@ impl Assembler {
 
 /// Write the call to the exit thunk into the room that a patch point left for it
 pub fn write_patch_point_call(cb: &mut CodeBlock, patch_point: CodePtr) {
-    let bytes = exit::exit_call_bytes();
+    let address = patch_point.raw_ptr(cb) as usize;
+    let bytes = exit::patch_point_call_bytes(address, exit::trampoline_for(address));
     cb.with_write_ptr(patch_point, |cb| cb.write_bytes(&bytes));
-    let start = patch_point.raw_ptr(cb);
-    unsafe { rb_jit_icache_invalidate(start as *mut _, start.add(bytes.len()) as *mut _) };
+    unsafe { rb_jit_icache_invalidate(address as *mut _, (address + bytes.len()) as *mut _) };
 }
 
 /// Notes in generated code. There is nowhere to put them at the moment.
