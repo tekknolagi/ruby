@@ -24,7 +24,7 @@ use crate::stats::{CompileError, exit_counter_for_compile_error, exit_counter_fo
 use crate::stats::{counter_ptr, with_compile_time_stat, trace_compile_phase, trace_compile_phase_with, Counter, Counter::{compile_time_ns, exit_compile_error}};
 use crate::{cruby::*, options::debug, virtualmem::CodePtr};
 use crate::backend::{self, Assembler, BranchEdge, CodeBlock, Cond, CFP, EC, NATIVE_BASE_PTR, Opnd, SP, SideExit, SideExitRecompile, SideExitStackMap, SideExitTarget, StackMapEntry, Target, asm_ccall, asm_comment};
-use crate::hir::{self, iseq_to_hir, BlockId, Invariant, RangeType, SideExitReason::{self, *}, SpecialBackrefSymbol, SpecialObjectType};
+use crate::hir::{self, iseq_to_hir, Invariant, RangeType, SideExitReason::{self, *}, SpecialBackrefSymbol, SpecialObjectType};
 use crate::hir::{BlockHandler, CCallVariadicData, CCallWithFrameData, CondBranchHasTypeData, Const, FieldName, FrameState, Function, Insn, InsnId, Recompile, SendDirectData, SendFallbackReason, qualified_method_name};
 use crate::hir_type::{types, Type};
 use crate::options::{get_option, InlineDepth, DEFAULT_MAX_VERSIONS};
@@ -3825,8 +3825,6 @@ macro_rules! c_callable {
         $vis extern "C" fn $f $args $(-> $ret)? $body
     };
 }
-#[cfg(test)]
-pub(crate) use c_callable;
 
 c_callable! {
     /// Called from JIT side-exit code to invalidate an [`IseqVersion`] for recompilation.

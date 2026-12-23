@@ -477,7 +477,13 @@ impl Assembler {
         let BlockInfo { hir_block_id, rpo_index, .. } = self.blocks[self.current];
         let selector = unsafe { (self.lib.param)(f, 3) };
         let otherwise = self.new_cg_block(hir_block_id, rpo_index);
-        let cases: Vec<CgBlock> = entries.iter().map(|block| block.0 as CgBlock).collect();
+        let mut cases: Vec<CgBlock> = entries.iter().map(|block| block.0 as CgBlock).collect();
+        // The exit handler continues at the block that returns Qundef. When the function only gets
+        // there through patch points, nothing in it branches there, so keep the block with a
+        // selector that no caller passes.
+        if let Some(exit_ret) = self.exit_ret {
+            cases.push(exit_ret);
+        }
         unsafe { (self.lib.switch)(f, selector, otherwise as CgBlock, cases.as_ptr(), cases.len() as c_int) };
         self.blocks[self.current].terminated = true;
     }
@@ -968,8 +974,8 @@ impl Assembler {
 
     // ---- Side exits ----
 
-    /// The block that returns `Qundef`. It does that with a call, for the exit handler to have a
-    /// place to continue at with the result it wants returned: right after the call.
+    /// The block that returns `Qundef`. It starts with a stack map with nothing in it, which
+    /// tells the exit handler where the block is, to continue there.
     fn exit_ret_block(&mut self) -> CgBlock {
         if let Some(block) = self.exit_ret {
             return block;
@@ -1098,7 +1104,7 @@ impl Assembler {
         let scratch_base = unsafe { (lib.frame_slots)(f) };
         let scratch_slots = self.sites.iter().map(|site| site.captures.len()).max().unwrap_or(0);
 
-        let dump_mlir = get_option_ref!(dump_lir).is_some();
+        let dump_mlir = get_option!(dump_lir);
         let dump_disasm = get_option_ref!(dump_disasm);
         if dump_mlir {
             let text = unsafe { CStr::from_ptr((lib.dump)(f, DUMP_MLIR)) };
@@ -1148,7 +1154,12 @@ impl Assembler {
             }
         }
 
-        let records = match exit::parse_stack_maps(unsafe { std::slice::from_raw_parts(code.stackmaps, code.stackmaps_size) }) {
+        // A function with no exits has no stack maps
+        let stack_maps: &[u8] = if code.stackmaps_size == 0 { &[] } else {
+            unsafe { std::slice::from_raw_parts(code.stackmaps, code.stackmaps_size) }
+        };
+        let records = if stack_maps.is_empty() { Ok(vec![]) } else { exit::parse_stack_maps(stack_maps) };
+        let records = match records {
             Ok(records) => records,
             Err(error) => {
                 eprintln!("ZJIT: unusable stack maps from LLVM: {error}");

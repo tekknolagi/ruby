@@ -135,7 +135,7 @@ pub struct Options {
     pub dump_hir_map: bool,
 
     /// Dump low-level IR
-    pub dump_lir: Option<HashSet<DumpLIR>>,
+    pub dump_lir: bool,
 
     /// Dump all compiled machine code.
     pub dump_disasm: Option<DumpDisasm>,
@@ -243,7 +243,7 @@ impl Default for Options {
                 None
             },
             dump_hir_map: false,
-            dump_lir: None,
+            dump_lir: false,
             dump_disasm: None,
             trace_side_exits: None,
             trace_side_exits_sample_interval: 0,
@@ -312,42 +312,11 @@ pub enum DumpHIR {
     Debug,
 }
 
-/// --zjit-dump-lir values. Using snake_case to stringify the exact filter value.
-#[allow(non_camel_case_types)]
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub enum DumpLIR {
-    /// Dump the initial LIR
-    init,
-    /// Dump LIR after {arch}_split
-    split,
-    /// Dump LIR after alloc_regs
-    alloc_regs,
-    /// Dump LIR after compile_exits
-    compile_exits,
-    /// Dump LIR after resolve_parallel_mov
-    resolve_parallel_mov,
-    /// Dump LIR after {arch}_scratch_split
-    scratch_split,
-    /// Dump live intervals grid before alloc_regs
-    live_intervals,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub enum DumpDisasm {
     Stdout,
     File(std::os::unix::io::RawFd),
 }
-
-/// All compiler stages for --zjit-dump-lir=all.
-const DUMP_LIR_ALL: &[DumpLIR] = &[
-    DumpLIR::init,
-    DumpLIR::split,
-    DumpLIR::alloc_regs,
-    DumpLIR::compile_exits,
-    DumpLIR::resolve_parallel_mov,
-    DumpLIR::scratch_split,
-    DumpLIR::live_intervals,
-];
 
 /// Maximum value for --zjit-mem-size in MiB.
 /// We set 1TiB just to avoid overflow. We could make it smaller.
@@ -356,18 +325,6 @@ const MAX_MEM_MIB: usize = 1024 * 1024;
 /// Maximum value for --zjit-exec-mem-size in MiB. rb_jit_reserve_addr_space() takes the size
 /// in bytes as u32, and 4095 MiB is the largest MiB value below u32::MAX (4096 MiB is 2^32 bytes).
 const MAX_EXEC_MEM_MIB: usize = 4095;
-
-/// Macro to dump LIR if --zjit-dump-lir is specified
-macro_rules! asm_dump {
-    ($asm:expr, $target:ident) => {
-        if let Some(crate::options::Options { dump_lir: Some(dump_lirs), .. }) = unsafe { crate::options::OPTIONS.as_ref() } {
-            if dump_lirs.contains(&crate::options::DumpLIR::$target) {
-                println!("LIR {}:\n{}", stringify!($target), $asm);
-            }
-        }
-    };
-}
-pub(crate) use asm_dump;
 
 /// Macro to get an option value by name
 macro_rules! get_option {
@@ -643,35 +600,7 @@ fn parse_option(str_ptr: *const std::os::raw::c_char) -> Option<()> {
             options.mlir = Some(std::ffi::CString::new(path).ok()?);
         }
 
-        ("dump-lir", "") => options.dump_lir = Some(HashSet::from([DumpLIR::init])),
-        ("dump-lir", filters) => {
-            let mut dump_lirs = HashSet::new();
-            for filter in filters.split(',') {
-                let dump_lir = match filter {
-                    "all" => {
-                        for &dump_lir in DUMP_LIR_ALL {
-                            dump_lirs.insert(dump_lir);
-                        }
-                        continue;
-                    }
-                    "init" => DumpLIR::init,
-                    "split" => DumpLIR::split,
-                    "alloc_regs" => DumpLIR::alloc_regs,
-                    "compile_exits" => DumpLIR::compile_exits,
-                    "resolve_parallel_mov" => DumpLIR::resolve_parallel_mov,
-                    "scratch_split" => DumpLIR::scratch_split,
-                    "live_intervals" => DumpLIR::live_intervals,
-                    _ => {
-                        let valid_options = DUMP_LIR_ALL.iter().map(|opt| format!("{opt:?}")).collect::<Vec<_>>().join(", ");
-                        eprintln!("invalid --zjit-dump-lir option: '{filter}'");
-                        eprintln!("valid --zjit-dump-lir options: all, {valid_options}");
-                        return None;
-                    }
-                };
-                dump_lirs.insert(dump_lir);
-            }
-            options.dump_lir = Some(dump_lirs);
-        }
+        ("dump-lir", "") => options.dump_lir = true,
 
         ("dump-disasm", _) => {
             if !cfg!(feature = "disasm") {

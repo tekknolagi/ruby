@@ -1,8 +1,8 @@
 //! This module is responsible for marking/moving objects on GC.
 
 use std::ptr::null;
-use std::{ffi::c_void, ops::Range};
-use crate::{cruby::*, state::ZJITState, stats::with_time_stat, virtualmem::CodePtr};
+use std::ffi::c_void;
+use crate::{cruby::*, state::ZJITState, stats::with_time_stat};
 use crate::payload::{IseqPayload, IseqVersionRef, get_iseq_payload_ptr};
 use crate::stats::Counter::gc_time_ns;
 

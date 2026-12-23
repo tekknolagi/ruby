@@ -9,7 +9,6 @@ use crate::backend::CodeBlock;
 use crate::options::{get_option, rb_zjit_prepare_options};
 use crate::jit_frame::{JITFrame, JITFrameAllocator};
 use crate::stats::{Counters, InsnCounters, PerfettoTracer, total_mem_bytes};
-use crate::virtualmem::CodePtr;
 use std::sync::atomic::AtomicUsize;
 use std::collections::{HashMap, HashSet};
 use std::ptr::null;

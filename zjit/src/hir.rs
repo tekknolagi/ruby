@@ -32,7 +32,7 @@ macro_rules! hir_comment {
             $crate::options::get_option_ref!(dump_hir_opt).is_some() ||
             $crate::options::get_option_ref!(dump_hir_graphviz).is_some() ||
             $crate::options::get_option!(dump_hir_iongraph) ||
-            $crate::options::get_option_ref!(dump_lir).is_some() ||
+            $crate::options::get_option!(dump_lir) ||
             $crate::options::get_option_ref!(dump_disasm).is_some();
         if enable_comment {
             $func.push_comment($block, format!($($arg)*));
