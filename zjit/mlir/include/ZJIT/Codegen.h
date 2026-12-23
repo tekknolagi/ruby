@@ -147,15 +147,19 @@ void zjit_cg_stackmap(zjit_cg_function *function, int64_t id,
 struct zjit_cg_code {
   /// The function's address, inside the arena.
   const uint8_t *entry;
-  /// How much of the arena the function took, from its start.
+  /// The `arena_used` bytes to copy to the start of the arena. Valid until
+  /// the function is freed.
+  const uint8_t *bytes;
+  /// How much of the arena the function takes, from its start.
   size_t arena_used;
   /// The `__llvm_stackmaps` section. Valid until the function is freed.
   const uint8_t *stackmaps;
   size_t stackmaps_size;
 };
 
-/// Emit the function into `arena`, which must be writable. `scratch_slots`
-/// more slots are added to the frame area. `opt_level` is LLVM's code
+/// Emit the function as it will sit at `arena`, which is not written to:
+/// the caller copies `code->bytes` there. `scratch_slots` more slots are
+/// added to the frame area. `opt_level` is LLVM's code
 /// generation level, 0 to 3. Returns 0 on success, 1 if the arena is too
 /// small and 2 on any other failure.
 int zjit_cg_compile(zjit_cg_function *function, int scratch_slots,

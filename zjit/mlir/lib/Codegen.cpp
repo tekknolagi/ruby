@@ -97,12 +97,13 @@ llvm::TargetMachine *targetMachine(int optLevel, std::string &error) {
   return machines[optLevel].get();
 }
 
-/// Puts what the code needs at run time in the arena and the rest, which
-/// only the compiler reads, on the heap.
+/// Lays out what the code needs at run time as it will sit at `target`, but
+/// builds it in a staging buffer: the caller copies the bytes into
+/// executable memory itself. What only the compiler reads goes on the heap.
 class ArenaMemoryManager : public llvm::RTDyldMemoryManager {
 public:
-  ArenaMemoryManager(uint8_t *arena, size_t size)
-      : arena(arena), size(size) {}
+  ArenaMemoryManager(uint64_t target, size_t size, size_t stagingSize)
+      : target(target), size(size), staging(std::min(size, stagingSize)) {}
 
   uint8_t *allocateCodeSection(uintptr_t bytes, unsigned alignment, unsigned,
                                StringRef) override {
@@ -127,8 +128,16 @@ public:
   void registerEHFrames(uint8_t *, uint64_t, size_t) override {}
   void deregisterEHFrames() override {}
 
-  uint8_t *arena;
+  /// Tell the loader where each staged section will really live
+  void mapSections(llvm::RuntimeDyld &loader) {
+    for (size_t offset : sections)
+      loader.mapSectionAddress(staging.data() + offset, target + offset);
+  }
+
+  uint64_t target;
   size_t size;
+  std::vector<uint8_t> staging;
+  std::vector<size_t> sections;
   size_t used = 0;
   bool overflowed = false;
   uint8_t *stackMaps = nullptr;
@@ -137,16 +146,15 @@ public:
 private:
   uint8_t *allocate(uintptr_t bytes, unsigned alignment) {
     alignment = std::max(alignment, 1u);
-    uintptr_t start = llvm::alignTo(reinterpret_cast<uintptr_t>(arena) + used,
-                                    alignment);
-    size_t offset = start - reinterpret_cast<uintptr_t>(arena);
-    if (offset + bytes > size) {
+    size_t offset = llvm::alignTo(target + used, alignment) - target;
+    if (offset + bytes > staging.size()) {
       // RuntimeDyld cannot be told no. Let it finish somewhere harmless.
       overflowed = true;
       return allocateOnHeap(bytes, alignment);
     }
     used = offset + bytes;
-    return reinterpret_cast<uint8_t *>(start);
+    sections.push_back(offset);
+    return staging.data() + offset;
   }
 
   uint8_t *allocateOnHeap(uintptr_t bytes, unsigned alignment) {
@@ -186,6 +194,7 @@ struct zjit_cg_function {
   std::string dumpText, llvmText, asmText;
   bool keepDumps = false;
   std::vector<uint8_t> stackMaps;
+  std::vector<uint8_t> staged;
 
   zjit_cg_function(const char *name, int numParams, int fixedFrameSlots)
       : ctx(contexts().acquire()), builder(&ctx), loc(UnknownLoc::get(&ctx)),
@@ -348,13 +357,15 @@ int zjit_cg_function::compile(int scratchSlots, int optLevel, uint8_t *arena,
     return fail("LLVM made an object file it cannot read: " +
                 llvm::toString(objectFile.takeError()));
 
-  ArenaMemoryManager memory(arena, arenaSize);
+  ArenaMemoryManager memory(reinterpret_cast<uint64_t>(arena), arenaSize,
+                            object.size() + 4096);
   llvm::RuntimeDyld loader(memory, memory);
   loader.loadObject(**objectFile);
   if (loader.hasError())
     return fail("could not load the code: " + loader.getErrorString());
   if (memory.overflowed)
     return fail("out of executable memory", 1);
+  memory.mapSections(loader);
   loader.resolveRelocations();
   if (loader.hasError())
     return fail("could not relocate the code: " + loader.getErrorString());
@@ -367,6 +378,8 @@ int zjit_cg_function::compile(int scratchSlots, int optLevel, uint8_t *arena,
 
   stackMaps.assign(memory.stackMaps, memory.stackMaps + memory.stackMapsSize);
   code->entry = reinterpret_cast<const uint8_t *>(symbol.getAddress());
+  staged = std::move(memory.staging);
+  code->bytes = staged.data();
   code->arena_used = memory.used;
   code->stackmaps = stackMaps.data();
   code->stackmaps_size = stackMaps.size();
