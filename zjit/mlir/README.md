@@ -76,9 +76,7 @@ for the address that ZJIT is going to put it at. ZJIT finds the library at
 
 - A compiled function is `i64 fn(ec, cfp, sp, selector, args...)`. `selector`
   picks the entry: 0 for the interpreter's, `n + 1` for the JIT-to-JIT entry
-  that has `n` optional parameters filled in. A JIT-to-JIT call reads the
-  address to call out of its `IseqCall`, and asks `function_stub_hit` to
-  compile the callee when there's none.
+  that has `n` optional parameters filled in.
 - Compiled functions use LLVM's `preserve_none` calling convention, so they
   save no registers for their callers. The interpreter calls them through
   `zjit_enter`, which saves what C expects to survive a call.
