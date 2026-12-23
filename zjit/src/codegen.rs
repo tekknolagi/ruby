@@ -1776,7 +1776,7 @@ fn gen_send_iseq_direct(
     let jit_frame = gen_write_jit_frame(asm, state);
     gen_save_sp(asm, stack_size);
 
-    asm.stack_map(stack_map, jit_frame, state.depth);
+    asm.stack_map_at_jit_call(stack_map, jit_frame, state.depth);
 
     let block_handler = block.map(|bh| gen_block_handler_opnd(asm, bh));
 
@@ -2006,7 +2006,7 @@ fn gen_invoke_block_iseq_direct(
     let jit_frame = gen_write_jit_frame(asm, state);
     gen_save_sp(asm, stack_size);
 
-    asm.stack_map(stack_map, jit_frame, state.depth);
+    asm.stack_map_at_jit_call(stack_map, jit_frame, state.depth);
 
     gen_push_frame(asm, args.len(), state, ControlFrame {
         recv: captured_self,

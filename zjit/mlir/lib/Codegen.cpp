@@ -10,16 +10,20 @@
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/ExecutionEngine/RTDyldMemoryManager.h"
 #include "llvm/ExecutionEngine/RuntimeDyld.h"
+#include "llvm/IR/BuiltinGCs.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/IR/Statepoint.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
@@ -71,6 +75,15 @@ llvm::TargetMachine *targetMachine(int optLevel, std::string &error) {
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
     llvm::InitializeNativeTargetAsmParser();
+    llvm::linkAllBuiltinGCs();
+    // Frame map values go to a call in registers, like any other operand. The
+    // register allocator points the map at the stack slot of a value that it
+    // spills over the call, and FixupStatepointCallerSaved spills the others.
+    // Without this, instruction selection stores every value at every call.
+    auto &options = llvm::cl::getRegisteredOptions();
+    auto option = options.find("use-registers-for-deopt-values");
+    if (option != options.end())
+      option->second->addOccurrence(1, option->first, "true");
     return true;
   }();
   (void)initialized;
@@ -348,8 +361,7 @@ int zjit_cg_function::compile(int scratchSlots, int optLevel, uint8_t *arena,
   if (jitCC)
     function->setCallingConv(llvm::CallingConv::PreserveNone);
   // Patchable calls say swifttailcc, and have the stack map ID for a callee.
-  // They become patchpoints with no target: the arguments are where the callee
-  // expects them, and the call instruction is left for ZJIT to write.
+  // They become statepoints.
   std::vector<llvm::CallInst *> patchable;
   for (llvm::BasicBlock &block : *function)
     for (llvm::Instruction &inst : block)
@@ -366,24 +378,55 @@ int zjit_cg_function::compile(int scratchSlots, int optLevel, uint8_t *arena,
       id = llvm::dyn_cast<llvm::ConstantInt>(callee->getOperand(0));
     if (!id)
       return fail("a patchable call lost its stack map ID");
-    llvm::Type *int64 = llvm::Type::getInt64Ty(llvmContext);
-    llvm::Type *int32 = llvm::Type::getInt32Ty(llvmContext);
-    std::vector<llvm::Value *> operands = {
-        id, llvm::ConstantInt::get(int32, callPatchBytes),
-        llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(llvmContext)),
-        llvm::ConstantInt::get(int32, call->arg_size())};
-    for (llvm::Use &arg : call->args())
-      operands.push_back(arg.get());
-    llvm::Function *intrinsic = llvm::Intrinsic::getOrInsertDeclaration(
-        llvmModule.get(), llvm::Intrinsic::experimental_patchpoint, {int64});
-    llvm::CallInst *patchpoint =
-        llvm::CallInst::Create(intrinsic, operands, "", call->getIterator());
-    patchpoint->setCallingConv(llvm::CallingConv::PreserveNone);
-    call->replaceAllUsesWith(patchpoint);
+
+    // What the caller's interpreter frame is made of comes in a stack map
+    // with the same ID, just before the call. The first value is the frame
+    // area, which says where the rest are in relation to it.
+    llvm::CallInst *marker = nullptr;
+    for (llvm::Instruction *prev = call->getPrevNode(); prev && !marker;
+         prev = prev->getPrevNode())
+      if (auto *intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(prev))
+        if (intrinsic->getIntrinsicID() ==
+                llvm::Intrinsic::experimental_stackmap &&
+            intrinsic->getArgOperand(0) == id)
+          marker = intrinsic;
+    if (!marker)
+      return fail("a patchable call lost its frame map");
+    std::vector<llvm::Value *> deopt;
+    for (unsigned i = 2; i < marker->arg_size(); i++) {
+      llvm::Value *value = marker->getArgOperand(i);
+      if (i == 2)
+        if (auto *cast = llvm::dyn_cast<llvm::PtrToIntInst>(value))
+          value = cast->getPointerOperand();
+      deopt.push_back(value);
+    }
+    if (deopt.empty() || !llvm::isa<llvm::AllocaInst>(deopt[0]))
+      return fail("a frame map lost the frame area");
+
+    // A statepoint with no target: the arguments are where the callee expects
+    // them, the call instruction is left for ZJIT to write, and the register
+    // allocator says where on the stack each of the frame's values is while
+    // the callee runs. Values that are needed after the call have to be
+    // spilled anyway, so those cost nothing more.
+    std::vector<llvm::Value *> args(call->arg_begin(), call->arg_end());
+    llvm::IRBuilder<> irBuilder(call);
+    llvm::CallInst *statepoint = irBuilder.CreateGCStatepointCall(
+        id->getZExtValue(), callPatchBytes,
+        llvm::FunctionCallee(
+            call->getFunctionType(),
+            llvm::ConstantPointerNull::get(
+                llvm::PointerType::getUnqual(llvmContext))),
+        args, llvm::ArrayRef<llvm::Value *>(deopt), {});
+    statepoint->setCallingConv(llvm::CallingConv::PreserveNone);
+    llvm::Value *result = irBuilder.CreateGCResult(
+        statepoint, llvm::Type::getInt64Ty(llvmContext));
+    call->replaceAllUsesWith(result);
     call->eraseFromParent();
+    marker->eraseFromParent();
     if (auto *cast = llvm::dyn_cast<llvm::Instruction>(callee))
       if (cast->use_empty())
         cast->eraseFromParent();
+    function->setGC("statepoint-example");
   }
 
   // Variables become SSA values
@@ -664,14 +707,28 @@ zjit_cg_value zjit_cg_call_jit(zjit_cg_function *f, zjit_cg_value callee,
 zjit_cg_value zjit_cg_call_jit_patchable(zjit_cg_function *f, int64_t id,
                                          int num_bytes,
                                          const zjit_cg_value *args,
-                                         int num_args) {
+                                         int num_args,
+                                         const zjit_cg_value *live,
+                                         int num_live) {
+  OpBuilder &b = f->builder;
+  // The frame map, which compile() makes part of the call
+  SmallVector<Value> mapOperands;
+  mapOperands.push_back(f->constant(id));
+  mapOperands.push_back(
+      LLVM::ConstantOp::create(b, f->loc, f->intType(32), int64_t(0)));
+  mapOperands.push_back(
+      LLVM::PtrToIntOp::create(b, f->loc, f->i64, f->frameAlloca->getResult(0)));
+  for (int i = 0; i < num_live; i++)
+    mapOperands.push_back(f->value(live[i]));
+
   SmallVector<Value> operands;
   operands.push_back(
-      LLVM::IntToPtrOp::create(f->builder, f->loc, f->ptr, f->constant(id)));
+      LLVM::IntToPtrOp::create(b, f->loc, f->ptr, f->constant(id)));
   for (int i = 0; i < num_args; i++)
     operands.push_back(f->value(args[i]));
+  LLVM::CallIntrinsicOp::create(b, f->loc, b.getStringAttr("llvm.experimental.stackmap"), mapOperands);
   SmallVector<Type> paramTypes(num_args, f->i64);
-  auto call = LLVM::CallOp::create(f->builder, f->loc, LLVM::LLVMFunctionType::get(f->i64, paramTypes), operands);
+  auto call = LLVM::CallOp::create(b, f->loc, LLVM::LLVMFunctionType::get(f->i64, paramTypes), operands);
   call.setCConv(LLVM::cconv::CConv::SwiftTail);
   f->callPatchBytes = num_bytes;
   return f->define(call.getResult());

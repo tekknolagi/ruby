@@ -390,6 +390,10 @@ pub struct Assembler {
     num_calls: usize,
     /// The number of patchable calls emitted so far
     num_patchable_calls: usize,
+    /// The frame map that the next [Self::jit_call_patchable] takes
+    pending_frame_map: Option<FrameMap>,
+    /// The frame map of each patchable call
+    frame_maps: Vec<FrameMap>,
     /// The block, `num_calls`, and site of the patch point emitted last
     last_patch_point: Option<(usize, usize, usize)>,
     /// The size of the VM stack that the next C call must leave alone
@@ -441,6 +445,8 @@ impl Assembler {
                 exit_blocks: HashMap::new(),
                 num_calls: 0,
                 num_patchable_calls: 0,
+                pending_frame_map: None,
+                frame_maps: vec![],
                 last_patch_point: None,
                 leaf_ccall_stack_size: None,
             }
@@ -958,14 +964,32 @@ impl Assembler {
     /// and [write_call] writes it.
     pub fn jit_call_patchable(&mut self, opnds: Vec<Opnd>) -> (Opnd, usize) {
         let args = self.vals(&opnds);
+        // The caller's frame map goes with the call, for LLVM to say where the values are
+        let frame_map = self.pending_frame_map.take().expect("a call to generated code needs a frame map");
+        let live: Vec<CgValue> = frame_map.stack.iter().filter_map(|entry| match *entry {
+            StackMapEntry::Opnd(Opnd::Value(value)) if value.special_const_p() => None,
+            StackMapEntry::Opnd(opnd @ Opnd::Value(_)) => Some(self.val(opnd)),
+            StackMapEntry::Opnd(Opnd::VReg { idx, .. }) => Some(idx),
+            _ => None,
+        }).collect();
         let f = self.open();
         let index = self.num_patchable_calls;
         self.num_patchable_calls += 1;
         self.num_calls += 1;
+        self.frame_maps.push(frame_map);
         let idx = unsafe {
-            (self.lib.call_jit_patchable)(f, (CALL_ID_BASE + index as u64) as i64, PATCH_POINT_BYTES as c_int, args.as_ptr(), args.len() as c_int)
+            (self.lib.call_jit_patchable)(f, (CALL_ID_BASE + index as u64) as i64, PATCH_POINT_BYTES as c_int,
+                args.as_ptr(), args.len() as c_int, live.as_ptr(), live.len() as c_int)
         };
         (Opnd::VReg { idx, num_bits: 64 }, index)
+    }
+
+    /// Describe to the VM where the values of the interpreter's frames are while the function
+    /// is in the call to generated code that comes next. Unlike [Self::stack_map], this leaves
+    /// it to LLVM to put the values on the stack, which it does at the call, and only for
+    /// the ones that it does not already have there.
+    pub fn stack_map_at_jit_call(&mut self, stack: Vec<StackMapEntry>, jit_frame: *const zjit_jit_frame, frame_depth: usize) {
+        self.pending_frame_map = Some(FrameMap { stack, jit_frame, frame_depth });
     }
 
     pub fn count_call_to(&mut self, fn_name: &str) {
@@ -1267,9 +1291,28 @@ impl Assembler {
         let mut patch_points = vec![];
         let mut jit_frames: Vec<Option<*const JITFrame>> = vec![None; self.sites.len()];
         let mut calls = vec![vec![]; self.num_patchable_calls];
+        let frame_slots = (scratch_base as usize + scratch_slots).next_multiple_of(2);
+        let mut call_locations: Vec<Option<&[exit::Location]>> = vec![None; self.num_patchable_calls];
         for record in records.iter().filter(|record| record.id >= CALL_ID_BASE) {
-            let call_addr = entry_addr + record.offset as usize;
-            calls[(record.id - CALL_ID_BASE) as usize].push(start_ptr.add_bytes(call_addr - start_addr));
+            let index = (record.id - CALL_ID_BASE) as usize;
+            // The record is for the return address
+            let call_addr = entry_addr + record.offset as usize - CALL_BYTES;
+            calls[index].push(start_ptr.add_bytes(call_addr - start_addr));
+            // LLVM can make copies of a call, but the frame only has one map
+            let locations = &record.locations[..];
+            if call_locations[index].is_some_and(|other| other != locations) {
+                eprintln!("ZJIT: LLVM gave copies of a call different stack maps");
+                return Err(CompileError::CodegenFailure);
+            }
+            call_locations[index] = Some(locations);
+        }
+        for (frame_map, locations) in self.frame_maps.iter().zip(call_locations) {
+            // LLVM can find that a call is never reached
+            let Some(locations) = locations else { continue };
+            if let Err(error) = frame_map.write(locations, frame_slots) {
+                eprintln!("ZJIT: unusable frame map from LLVM: {error}");
+                return Err(CompileError::CodegenFailure);
+            }
         }
         for record in records.iter().filter(|record| record.id != 0 && record.id < CALL_ID_BASE) {
             let index = record.id as usize - 1;
@@ -1374,3 +1417,50 @@ macro_rules! asm_ccall {
     }};
 }
 pub(crate) use asm_ccall;
+
+/// What an interpreter frame is made of during a call to generated code
+struct FrameMap {
+    stack: Vec<StackMapEntry>,
+    jit_frame: *const zjit_jit_frame,
+    /// The inlining depth of the frame that `jit_frame` is for
+    frame_depth: usize,
+}
+
+impl FrameMap {
+    /// Give the frame its stack map, now that LLVM has said in `locations` where the values
+    /// are: after three constants, the frame area of `frame_slots` slots, and then the values.
+    fn write(&self, locations: &[exit::Location], frame_slots: usize) -> Result<(), String> {
+        use exit::Location;
+        let &[_, _, _, Location::Direct(base_reg, area_offset), ref locations @ ..] = locations else {
+            return Err(format!("no frame area in {locations:?}"));
+        };
+        // Stack map slot `n` is `n` slots below the end of the frame area
+        let base_offset = area_offset as i64 + 8 * frame_slots as i64;
+        let mut locations = locations.iter();
+        let jit_frame = unsafe { &mut *(self.jit_frame as *mut JITFrame) };
+        let mut writer = jit_frame.stack_map_writer();
+        for entry in &self.stack {
+            match *entry {
+                StackMapEntry::Opnd(Opnd::Value(value)) if value.special_const_p() => writer.imm(value),
+                StackMapEntry::Opnd(Opnd::UImm(value)) => writer.imm(VALUE(value as usize)),
+                StackMapEntry::Opnd(Opnd::Value(_) | Opnd::VReg { .. }) => {
+                    match locations.next() {
+                        Some(&Location::Indirect(reg, offset)) if reg == base_reg && (base_offset - offset as i64) % 8 == 0 => {
+                            let slot = (base_offset - offset as i64) / 8 - self.frame_depth as i64;
+                            writer.vreg(slot as usize);
+                        }
+                        Some(&Location::Constant(value)) if VALUE(value as usize).special_const_p() => writer.imm(VALUE(value as usize)),
+                        location => return Err(format!("a value is at {location:?}, with the frame at {base_reg}+{area_offset}")),
+                    }
+                }
+                StackMapEntry::Opnd(opnd) => unreachable!("unexpected operand in a stack map: {opnd:?}"),
+                StackMapEntry::Skip(size) => writer.skip(size),
+                StackMapEntry::BasePtr { slot_index, stack_size } => writer.base_ptr(slot_index, stack_size),
+                StackMapEntry::SkipVmEnvData => writer.skip_vm_env_data(),
+                StackMapEntry::PrevFrame { receiver } => writer.prev_frame(receiver),
+            }
+        }
+        jit_frame.set_stack_map(writer);
+        Ok(())
+    }
+}

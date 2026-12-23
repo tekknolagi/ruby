@@ -102,12 +102,16 @@ zjit_cg_value zjit_cg_call(zjit_cg_function *function, zjit_cg_value callee,
 zjit_cg_value zjit_cg_call_jit(zjit_cg_function *function, zjit_cg_value callee,
                                const zjit_cg_value *args, int num_args);
 /// Like zjit_cg_call_jit(), but the call instruction has no target yet. It is
-/// `num_bytes` of room for a direct call, which the stack map record `id`
-/// gives the address of.
+/// `num_bytes` of room for a direct call, which ends where the stack map
+/// record `id` says. The record's locations are three constants, the frame
+/// area (see zjit_cg_frame_base(), which is past its end), and then where each
+/// of `live` is on the stack during the call.
 zjit_cg_value zjit_cg_call_jit_patchable(zjit_cg_function *function, int64_t id,
                                          int num_bytes,
                                          const zjit_cg_value *args,
-                                         int num_args);
+                                         int num_args,
+                                         const zjit_cg_value *live,
+                                         int num_live);
 /// The address that the function returns to.
 zjit_cg_value zjit_cg_return_address(zjit_cg_function *function);
 /// Give the function the calling convention of generated code, in which no

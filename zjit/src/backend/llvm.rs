@@ -99,7 +99,7 @@ cg_library! {
     call = c"zjit_cg_call": fn(f: *mut CgFunction, callee: CgValue, args: *const CgValue, num_args: c_int) -> CgValue;
     call_jit = c"zjit_cg_call_jit": fn(f: *mut CgFunction, callee: CgValue, args: *const CgValue, num_args: c_int) -> CgValue;
     set_jit_cc = c"zjit_cg_set_jit_cc": fn(f: *mut CgFunction);
-    call_jit_patchable = c"zjit_cg_call_jit_patchable": fn(f: *mut CgFunction, id: i64, num_bytes: c_int, args: *const CgValue, num_args: c_int) -> CgValue;
+    call_jit_patchable = c"zjit_cg_call_jit_patchable": fn(f: *mut CgFunction, id: i64, num_bytes: c_int, args: *const CgValue, num_args: c_int, live: *const CgValue, num_live: c_int) -> CgValue;
     return_address = c"zjit_cg_return_address": fn(f: *mut CgFunction) -> CgValue;
     var_new = c"zjit_cg_var_new": fn(f: *mut CgFunction) -> CgVar;
     var_get = c"zjit_cg_var_get": fn(f: *mut CgFunction, var: CgVar) -> CgValue;
