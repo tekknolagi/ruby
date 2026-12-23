@@ -102,6 +102,9 @@ for the address that ZJIT is going to put it at. ZJIT finds the library at
   that nothing uses afterwards cost a store. This relies on LLVM's
   `use-registers-for-deopt-values` and `restrict-statepoint-remat` options,
   which the library turns on.
+- Side exits and patch points have LLVM's `anyregcc` calling convention: the
+  register allocator treats them as keeping every register, so values stay
+  where they are over them. `zjit_exit_thunk` saves all registers first thing.
 - Heap objects that the code refers to are loaded from the oopmap, slots that
   the GC marks and updates through the ISEQ's payload.
 
