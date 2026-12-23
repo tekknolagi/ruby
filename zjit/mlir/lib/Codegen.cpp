@@ -388,7 +388,13 @@ int zjit_cg_function::compile(int scratchSlots, int optLevel, uint8_t *arena,
   for (llvm::BasicBlock &block : *function)
     for (llvm::Instruction &inst : block)
       if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
-        if (call->getCallingConv() == llvm::CallingConv::Tail)
+        // Side exits and patch points keep every register, so nothing has to
+        // move out of the way of one that the function runs past. The exit
+        // thunk saves them all before it runs anything else.
+        if (call->getIntrinsicID() ==
+            llvm::Intrinsic::experimental_patchpoint_void)
+          call->setCallingConv(llvm::CallingConv::AnyReg);
+        else if (call->getCallingConv() == llvm::CallingConv::Tail)
           call->setCallingConv(llvm::CallingConv::PreserveNone);
         else if (call->getCallingConv() == llvm::CallingConv::SwiftTail)
           patchable.push_back(call);
